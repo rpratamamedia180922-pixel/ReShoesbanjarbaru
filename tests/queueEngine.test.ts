@@ -8,7 +8,7 @@ import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts'
 
 const SAMPLE_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
-function makeBilling(amount = 150_000): PosOrderBillingInput {
+function makeBilling(amount = 120_000): PosOrderBillingInput {
   return {
     expressFeeRp: 0,
     deliveryFeeRp: 0,

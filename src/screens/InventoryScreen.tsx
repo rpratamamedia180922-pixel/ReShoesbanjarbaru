@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, ArrowDownCircle, ArrowUpCircle, Package, Plus, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ArrowDownCircle, ArrowUpCircle, Info, Package, Plus, RefreshCw } from 'lucide-react';
 import {
   EmptyStateCard,
   FilterChipRow,
@@ -10,12 +10,17 @@ import {
   StatusBadge,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
-import { INVENTORY_MOVEMENT_LABELS, InventoryItem, InventoryMovementType } from '../types/models';
+import {
+  INVENTORY_MOVEMENT_LABELS,
+  InventoryItem,
+  InventoryMovementType,
+  PAIR_INVENTORY_USAGE_LABELS,
+} from '../types/models';
 import { formatDateTime, formatRupiah, sanitizeCode } from '../utils/formatters';
 
 export const InventoryScreen: React.FC = () => {
   const { state, isManager, saveInventoryItem, recordInventoryMovement, showToast } = useReShoes();
-  const [tab, setTab] = useState<'STOCK' | 'REORDER' | 'HISTORY'>('STOCK');
+  const [tab, setTab] = useState<'STOCK' | 'REORDER' | 'PAIR_USAGE' | 'HISTORY'>('STOCK');
   const [editingSku, setEditingSku] = useState<InventoryItem | null>(null);
   const [movementModal, setMovementModal] = useState<{ item: InventoryItem; type: InventoryMovementType } | null>(null);
   const [movQty, setMovQty] = useState('1');
@@ -86,23 +91,64 @@ export const InventoryScreen: React.FC = () => {
           icon={<AlertTriangle className="h-4 w-4" />}
         />
         <KpiMetricCard
-          title="Nilai Estimasi Stok"
+          title="Nilai Aset Stok Saat Ini"
           value={formatRupiah(totalInventoryValueRp)}
+          subtitle="Aset persediaan (bukan HPP sebelum dipakai)"
           accent="gold"
         />
       </div>
+
+      <ReShoesCard className="flex items-start gap-2.5 border-[var(--info)]/30 bg-[var(--info-bg)]/40 text-xs">
+        <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--info)]" />
+        <div className="text-[var(--text-secondary)]">
+          <span className="font-bold text-[var(--text-primary)]">Aturan Akuntansi Persediaan &amp; HPP:</span> Pembelian atau restock bahan (<span className="font-mono-num font-semibold">STOCK_IN</span>) menambah <span className="font-semibold">Nilai Aset Persediaan</span> dan <span className="font-bold text-[var(--info)]">TIDAK langsung dicatat sebagai HPP</span>. Biaya bahan hanya masuk ke HPP setelah digunakan per pasang sepatu (<span className="font-semibold">Pemakaian per Pasang • CONSUMED</span>).
+        </div>
+      </ReShoesCard>
 
       <FilterChipRow
         options={[
           { value: 'STOCK' as const, label: 'Semua Stok Bahan', count: state.inventoryItems.length },
           { value: 'REORDER' as const, label: 'Perlu Reorder', count: reorderItems.length },
+          { value: 'PAIR_USAGE' as const, label: 'Pemakaian per Pasang', count: state.pairInventoryUsage.length },
           { value: 'HISTORY' as const, label: 'Riwayat Mutasi', count: state.inventoryMovements.length },
         ]}
         selected={tab}
         onSelect={setTab}
       />
 
-      {tab === 'HISTORY' ? (
+      {tab === 'PAIR_USAGE' ? (
+        state.pairInventoryUsage.length === 0 ? (
+          <EmptyStateCard
+            icon={<Package className="h-6 w-6" />}
+            title="Belum Ada Pemakaian Bahan per Pasang"
+            subtitle="Catat pemakaian bahan dari detail pasang sepatu di POS, Antrean Produksi, atau Tugas Teknisi."
+          />
+        ) : (
+          <div className="space-y-2">
+            {state.pairInventoryUsage.map((u) => (
+              <ReShoesCard key={u.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-num font-extrabold">{u.shoeCode}</span>
+                    <span className="font-bold">{u.inventoryItemName}</span>
+                    <StatusBadge
+                      label={PAIR_INVENTORY_USAGE_LABELS[u.status]}
+                      tone={u.status === 'CONSUMED' ? 'success' : u.status === 'RETURNED' || u.status === 'REVERSED' ? 'neutral' : 'info'}
+                    />
+                  </div>
+                  <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                    Order {u.orderNumber} • Qty {u.quantityUsed} {u.unit} × {formatRupiah(u.unitCostRp)} • Oleh {u.actorName}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    Stok: {u.stockBefore} → {u.stockAfter} • {formatDateTime(u.updatedAt)}
+                  </div>
+                </div>
+                <div className="font-mono-num text-sm font-extrabold">{formatRupiah(u.totalCostRp)}</div>
+              </ReShoesCard>
+            ))}
+          </div>
+        )
+      ) : tab === 'HISTORY' ? (
         state.inventoryMovements.length === 0 ? (
           <EmptyStateCard
             icon={<RefreshCw className="h-6 w-6" />}

@@ -10,6 +10,7 @@ import {
   createDefaultWhatsAppTemplates,
   createDefaultWorkshopMembers,
   DEFAULT_INVENTORY_ITEMS,
+  DEFAULT_TECHNICIAN_LEVEL_RATES_RP,
   RESHOES_MASTER_CATALOG,
 } from '../src/data/masterData.ts';
 import {
@@ -17,20 +18,28 @@ import {
   ArchiveBatch,
   AssignmentStatus,
   AuditLog,
+  Customer,
   FinancialAdjustment,
   FinancialPeriodSnapshot,
+  GoogleSyncLog,
+  HoldRequest,
   InventoryItem,
   InventoryMovement,
   MasterServiceItem,
   NewShoeInput,
   OperatingExpense,
   Order,
+  OrderEntityType,
   OrderPaymentStatus,
   OrderPhoto,
   OrderPhotoDocType,
   OrderStatus,
   OtherFinancialEntry,
   OwnerFinancialTarget,
+  PairInventoryUsage,
+  PairInventoryUsageStatus,
+  Partner,
+  PaymentTransaction,
   Payroll,
   PayrollPayment,
   PhotoType,
@@ -41,6 +50,8 @@ import {
   ProductionNotificationType,
   ProductionQueueOverride,
   QcInspection,
+  ReworkDefectCategory,
+  ReworkRecord,
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
@@ -49,6 +60,8 @@ import {
   SystemSettings,
   Technician,
   TechnicianEarning,
+  TechnicianLevelCode,
+  WagePolicyMethod,
   WhatsAppMessageLog,
   WhatsAppTemplate,
   WorkAssignment,
@@ -71,6 +84,13 @@ export interface ServerStateSnapshot {
   catalogItems: MasterServiceItem[];
   inventoryItems: InventoryItem[];
   inventoryMovements: InventoryMovement[];
+  customers: Customer[];
+  partners: Partner[];
+  pairInventoryUsage: PairInventoryUsage[];
+  paymentTransactions: PaymentTransaction[];
+  holdRequests: HoldRequest[];
+  reworkRecords: ReworkRecord[];
+  googleSyncLogs: GoogleSyncLog[];
   orders: Order[];
   shoes: Shoe[];
   assignments: WorkAssignment[];
@@ -288,6 +308,13 @@ export class ProductionQueueEngine {
       this.setKv('catalogItems', [...RESHOES_MASTER_CATALOG], now);
       this.setKv('inventoryItems', [...DEFAULT_INVENTORY_ITEMS], now);
       this.setKv('inventoryMovements', [], now);
+      this.setKv('customers', [], now);
+      this.setKv('partners', [], now);
+      this.setKv('pairInventoryUsage', [], now);
+      this.setKv('paymentTransactions', [], now);
+      this.setKv('holdRequests', [], now);
+      this.setKv('reworkRecords', [], now);
+      this.setKv('googleSyncLogs', [], now);
       this.setKv('workPhotos', [], now);
       this.setKv('orderPhotos', [], now);
       this.setKv('payrolls', [], now);
@@ -337,6 +364,14 @@ export class ProductionQueueEngine {
     const actor = this.requireActor(actorId);
     if (!MANAGER_ROLES.has(actor.role)) {
       throw new QueueEngineError(403, 'FORBIDDEN_SUPERVISOR_ONLY', 'Aksi ini hanya diizinkan untuk Owner / Admin / QC Supervisor.');
+    }
+    return actor;
+  }
+
+  private requireAdminOrOwner(actorId?: string): WorkshopMember {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER' && actor.role !== 'ADMIN') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ADMIN_ONLY', 'Aksi ini hanya diizinkan untuk Owner atau Admin.');
     }
     return actor;
   }
@@ -672,6 +707,13 @@ export class ProductionQueueEngine {
       catalogItems: this.getKv('catalogItems', [...RESHOES_MASTER_CATALOG]),
       inventoryItems: this.getKv('inventoryItems', [...DEFAULT_INVENTORY_ITEMS]),
       inventoryMovements: this.getKv('inventoryMovements', []),
+      customers: this.getKv('customers', []),
+      partners: this.getKv('partners', []),
+      pairInventoryUsage: this.getKv('pairInventoryUsage', []),
+      paymentTransactions: this.getKv('paymentTransactions', []),
+      holdRequests: this.getKv('holdRequests', []),
+      reworkRecords: this.getKv('reworkRecords', []),
+      googleSyncLogs: this.getKv('googleSyncLogs', []),
       orders,
       shoes,
       assignments,
@@ -718,6 +760,13 @@ export class ProductionQueueEngine {
       'catalogItems',
       'inventoryItems',
       'inventoryMovements',
+      'customers',
+      'partners',
+      'pairInventoryUsage',
+      'paymentTransactions',
+      'holdRequests',
+      'reworkRecords',
+      'googleSyncLogs',
       'workPhotos',
       'orderPhotos',
       'payrolls',
@@ -754,6 +803,7 @@ export class ProductionQueueEngine {
       customerPhone?: string;
       notes?: string;
       deadlineHours: number;
+      deadlineMillis?: number;
       createdAtOverride?: number;
       shoes: NewShoeInput[];
       billing: PosOrderBillingInput;
@@ -769,7 +819,7 @@ export class ProductionQueueEngine {
   ): { order: Order; snapshot: ServerStateSnapshot } {
     const actor = this.requireManager(actorId);
     if (!params.customerName.trim() || params.shoes.length === 0) {
-      throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan dan minimal 1 pasang sepatu wajib diisi.');
+      throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra dan minimal 1 pasang sepatu wajib diisi.');
     }
 
     return this.runTx(() => {
@@ -780,11 +830,28 @@ export class ProductionQueueEngine {
       const inventoryItems = this.getKv<InventoryItem[]>('inventoryItems', [...DEFAULT_INVENTORY_ITEMS]);
       const inventoryMovements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
       const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+      const customers = this.getKv<Customer[]>('customers', []);
+      const partners = this.getKv<Partner[]>('partners', []);
+      const pairUsages = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+      const paymentTxs = this.getKv<PaymentTransaction[]>('paymentTransactions', []);
+
+      const entityType: OrderEntityType = params.billing.entityType === 'PARTNER' ? 'PARTNER' : 'CUSTOMER';
+      let resolvedPartner: Partner | undefined;
+      let resolvedCustomerId: string | null = params.billing.customerId ?? null;
+      let resolvedPartnerId: string | null = params.billing.partnerId ?? null;
+
+      if (entityType === 'PARTNER') {
+        resolvedPartner =
+          partners.find((p) => p.id === resolvedPartnerId) ??
+          partners.find((p) => p.partnerName.toLowerCase() === params.customerName.trim().toLowerCase());
+        resolvedPartnerId = resolvedPartner?.id ?? resolvedPartnerId;
+        resolvedCustomerId = null; // Strict Customer vs Partner isolation
+      }
 
       const nextSeq = settings.orderSequence + 1;
       const orderNumber = `ORD-${String(nextSeq).padStart(4, '0')}`;
       const orderId = generateId('ord');
-      const deadlineMillis = now + Math.max(1, params.deadlineHours) * 3_600_000;
+      const deadlineMillis = params.deadlineMillis ?? now + Math.max(1, params.deadlineHours) * 3_600_000;
 
       const subtotal = params.shoes.reduce((a, s) => a + Math.max(0, s.posPriceRp), 0);
       const totalBill = Math.max(
@@ -792,13 +859,78 @@ export class ProductionQueueEngine {
         subtotal + Math.max(0, params.billing.expressFeeRp) + Math.max(0, params.billing.deliveryFeeRp) - Math.max(0, params.billing.discountRp)
       );
       const paid = Math.max(0, params.billing.amountPaidRp);
+      if (paid > totalBill && totalBill > 0) {
+        throw new QueueEngineError(400, 'PAYMENT_EXCEEDS_BALANCE', 'Nominal DP / pembayaran tidak boleh melebihi total tagihan.');
+      }
       const paymentStatus: OrderPaymentStatus = paid <= 0 ? 'UNPAID' : paid >= totalBill ? 'PAID' : 'DP';
+      const displayName = resolvedPartner?.partnerName ?? params.customerName.trim();
+      const displayPhone = params.customerPhone?.trim() || resolvedPartner?.phone || null;
+
+      // Update Customer DB (only when entityType === 'CUSTOMER')
+      let nextCustomers = [...customers];
+      if (entityType === 'CUSTOMER') {
+        const cleanPhone = (params.customerPhone ?? '').trim();
+        const existingIdx = nextCustomers.findIndex(
+          (c) =>
+            (resolvedCustomerId && c.id === resolvedCustomerId) ||
+            (cleanPhone && c.phone === cleanPhone && c.name.toLowerCase() === displayName.toLowerCase()) ||
+            (!cleanPhone && c.name.toLowerCase() === displayName.toLowerCase())
+        );
+        if (existingIdx >= 0) {
+          const cur = nextCustomers[existingIdx];
+          const totalOrders = cur.totalOrders + 1;
+          const totalPairs = cur.totalPairs + params.shoes.length;
+          const totalSpentRp = cur.totalSpentRp + totalBill;
+          const nextSeg =
+            cur.segment === 'VIP' || totalSpentRp >= 1_500_000 ? 'VIP' : totalOrders >= 2 ? 'REPEAT' : cur.segment;
+          nextCustomers[existingIdx] = {
+            ...cur,
+            phone: cleanPhone || cur.phone,
+            firstTxAt: cur.firstTxAt ?? now,
+            lastTxAt: now,
+            totalOrders,
+            totalPairs,
+            totalSpentRp,
+            segment: nextSeg,
+            updatedAt: now,
+          };
+          resolvedCustomerId = cur.id;
+        } else {
+          const newCustId = resolvedCustomerId || generateId('cust');
+          const custCode = `CUST-${String(nextCustomers.length + 1).padStart(4, '0')}`;
+          nextCustomers = [
+            {
+              id: newCustId,
+              customerCode: custCode,
+              name: displayName,
+              phone: cleanPhone,
+              address: null,
+              firstTxAt: now,
+              lastTxAt: now,
+              totalOrders: 1,
+              totalPairs: params.shoes.length,
+              totalSpentRp: totalBill,
+              segment: totalBill >= 1_500_000 ? 'VIP' : 'NEW',
+              notes: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+            ...nextCustomers,
+          ];
+          resolvedCustomerId = newCustId;
+        }
+      }
 
       const newOrder: Order = {
         id: orderId,
         orderNumber,
-        customerName: params.customerName.trim(),
-        customerPhone: params.customerPhone?.trim() || null,
+        entityType,
+        customerId: resolvedCustomerId,
+        partnerId: resolvedPartnerId,
+        partnerName: resolvedPartner?.partnerName ?? (entityType === 'PARTNER' ? displayName : null),
+        partnerOrderNumber: params.billing.partnerOrderNumber?.trim() || (entityType === 'PARTNER' ? `MTR-${orderNumber}` : null),
+        customerName: displayName,
+        customerPhone: displayPhone,
         notes: params.notes?.trim() || null,
         status: 'OPEN',
         totalShoes: params.shoes.length,
@@ -811,30 +943,60 @@ export class ProductionQueueEngine {
         expressFeeRp: Math.max(0, params.billing.expressFeeRp),
         deliveryFeeRp: Math.max(0, params.billing.deliveryFeeRp),
         discountRp: Math.max(0, params.billing.discountRp),
+        otherDirectCostRp: Math.max(0, params.billing.otherDirectCostRp ?? 0),
         totalBillRp: totalBill,
         downPaymentRp: paid,
         amountPaidRp: paid,
         paymentStatus,
         paymentMethod: params.billing.paymentMethod,
-        orderSource: params.billing.orderSource,
+        orderSource:
+          entityType === 'PARTNER' && params.billing.orderSource === 'POS_COUNTER'
+            ? 'B2B'
+            : params.billing.orderSource,
         recognizedAtMillis: null,
       };
       this.saveOrder(newOrder);
+
+      const nextPaymentTxs = [...paymentTxs];
+      if (paid > 0) {
+        nextPaymentTxs.unshift({
+          id: generateId('ptx'),
+          orderId,
+          orderNumber,
+          entityType,
+          customerId: resolvedCustomerId,
+          partnerId: resolvedPartnerId,
+          transactionType: paid >= totalBill ? 'PAYMENT' : 'DP',
+          amountRp: paid,
+          method: params.billing.paymentMethod || 'Tunai',
+          paymentDateMillis: now,
+          notes: params.billing.paymentNotes?.trim() || (paid >= totalBill ? 'Pelunasan saat order masuk' : 'DP awal manual'),
+          reversedTransactionId: null,
+          actorId: actor.id,
+          actorName: actor.displayName,
+          createdAt: now,
+        });
+      }
 
       const maxGlobalRow = this.db.prepare('SELECT COALESCE(MAX(global_queue_seq), 0) AS max_seq FROM shoes').get() as {
         max_seq: number;
       };
       let nextGlobalSeq = maxGlobalRow.max_seq;
+      let nextQueueCounter = Math.max(settings.queueSequenceCounter ?? 0, nextGlobalSeq);
 
       const createdShoes: Shoe[] = [];
       const newMovements: InventoryMovement[] = [];
+      const newPairUsages: PairInventoryUsage[] = [];
       const updatedInventory = [...inventoryItems];
       const stageQueueKeysToRecompute = new Set<string>();
 
       params.shoes.forEach((shoeInput, idx) => {
         nextGlobalSeq += 1;
+        nextQueueCounter += 1;
         const shoeId = generateId('shoe');
         const shoeCode = `SH-${String(nextSeq).padStart(4, '0')}-${String(idx + 1).padStart(2, '0')}`;
+        const queueCode = `RSQ-${String(nextQueueCounter).padStart(3, '0')}`;
+        const shoeDeadlineMillis = shoeInput.deadlineMillis ?? deadlineMillis;
         const tpl =
           templates.find((t) => t.code === shoeInput.serviceCode && t.active) ??
           templates.find((t) => t.code === shoeInput.serviceCode) ??
@@ -847,6 +1009,11 @@ export class ProductionQueueEngine {
           orderId,
           orderNumber,
           shoeCode,
+          queueCode,
+          entityType,
+          customerId: resolvedCustomerId,
+          partnerId: resolvedPartnerId,
+          partnerName: newOrder.partnerName ?? null,
           customerName: newOrder.customerName,
           brand: shoeInput.brand.trim(),
           model: shoeInput.model.trim() || null,
@@ -857,25 +1024,30 @@ export class ProductionQueueEngine {
           templateId: tpl.id,
           templateVersion: tpl.version,
           initialConditionNotes: shoeInput.initialConditionNotes.trim() || null,
-          qrPayload: `RESHOES|${orderNumber}|${shoeCode}|${shoeId}`,
+          qrPayload: `RESHOES|${orderNumber}|${shoeCode}|${queueCode}|${shoeId}`,
           status: 'WAITING',
           currentStageIndex: 0,
           totalStages: Math.max(1, stages.length),
           archived: false,
           archiveBatchId: null,
-          deadlineMillis,
+          deadlineMillis: shoeDeadlineMillis,
           createdAt: now,
           updatedAt: now,
           serviceCatalogCode: shoeInput.serviceCatalogCode,
           financialCategory: shoeInput.financialCategory,
           posPriceRp: Math.max(0, shoeInput.posPriceRp),
           directMaterialCostRp: Math.max(0, shoeInput.directMaterialCostRp),
+          otherDirectCostRp: Math.max(0, shoeInput.otherDirectCostRp ?? 0),
           recognizedRevenueAtMillis: null,
           globalQueueSeq: nextGlobalSeq,
           queueStatus: 'ACTIVE',
           holdReason: null,
           heldById: null,
           heldAtMillis: null,
+          stageTransitionFlag: false,
+          lastStageTransitionAtMillis: null,
+          isExpressPriority: params.billing.expressFeeRp > 0,
+          priorityReason: params.billing.expressFeeRp > 0 ? 'Express Order' : null,
         };
         this.saveShoe(shoe);
         createdShoes.push(shoe);
@@ -918,7 +1090,7 @@ export class ProductionQueueEngine {
             photoCount: 0,
             archived: false,
             archiveBatchId: null,
-            deadlineMillis,
+            deadlineMillis: shoeDeadlineMillis,
             queueNumber,
             stageQueueKey,
             claimedAtMillis: null,
@@ -936,7 +1108,7 @@ export class ProductionQueueEngine {
           shoeCode: shoe.shoeCode,
           type: 'NEW_ORDER',
           title: 'Order Baru Masuk Antrean',
-          message: `Order baru masuk antrean produksi: ${shoe.shoeCode} (${shoe.serviceName}) — Antrean Global #${nextGlobalSeq}.`,
+          message: `Antrean ${queueCode} (${shoe.shoeCode} · ${shoe.serviceName}) masuk ke antrean produksi.`,
           keyPrefix: `new_order:${shoe.id}`,
           deepLinkScreen: 'production_control_center',
         });
@@ -967,6 +1139,27 @@ export class ProductionQueueEngine {
               actorName: actor.displayName,
               createdAt: now,
             });
+            newPairUsages.push({
+              id: generateId('piu'),
+              orderId,
+              orderNumber,
+              shoeId,
+              shoeCode,
+              inventoryItemId: target.id,
+              inventoryItemName: target.name,
+              unit: target.unit,
+              quantityUsed: qty,
+              unitCostRp: target.unitCostRp,
+              totalCostRp: qty * target.unitCostRp,
+              stockBefore: before,
+              stockAfter: after,
+              status: 'CONSUMED',
+              notes: `Otomatis dari layanan ${displayServiceName}`,
+              actorId: actor.id,
+              actorName: actor.displayName,
+              createdAt: now,
+              updatedAt: now,
+            });
           }
         }
       });
@@ -992,9 +1185,16 @@ export class ProductionQueueEngine {
         });
       }
 
-      this.setKv('settings', { ...settings, orderSequence: nextSeq, updatedAt: now }, now);
+      this.setKv(
+        'settings',
+        { ...settings, orderSequence: nextSeq, queueSequenceCounter: nextQueueCounter, updatedAt: now },
+        now
+      );
+      this.setKv('customers', nextCustomers, now);
       this.setKv('inventoryItems', updatedInventory, now);
       this.setKv('inventoryMovements', [...newMovements, ...inventoryMovements], now);
+      this.setKv('pairInventoryUsage', [...newPairUsages, ...pairUsages], now);
+      this.setKv('paymentTransactions', nextPaymentTxs, now);
       this.setKv('orderPhotos', [...createdOrderPhotos, ...orderPhotos], now);
 
       stageQueueKeysToRecompute.forEach((k) => this.recomputeAllStageQueues(k));
@@ -1003,7 +1203,7 @@ export class ProductionQueueEngine {
         'CREATE_ORDER',
         'Order',
         orderId,
-        `Order ${orderNumber} masuk antrean (${createdShoes.length} WO, total Rp${totalBill.toLocaleString('id-ID')})`
+        `Order ${orderNumber} [${entityType}] masuk antrean (${createdShoes.length} pair, total Rp${totalBill.toLocaleString('id-ID')})`
       );
 
       return { order: newOrder, snapshot: this.getFullSnapshot() };
@@ -1150,8 +1350,13 @@ export class ProductionQueueEngine {
       };
       this.saveAssignment(claimed);
 
-      if (shoe.status === 'WAITING') {
-        this.saveShoe({ ...shoe, status: 'IN_PROGRESS', updatedAt: now });
+      if (shoe.status === 'WAITING' || shoe.stageTransitionFlag) {
+        this.saveShoe({
+          ...shoe,
+          status: shoe.status === 'WAITING' ? 'IN_PROGRESS' : shoe.status,
+          stageTransitionFlag: false,
+          updatedAt: now,
+        });
       }
       const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(shoe.orderId) as { data_json: string } | undefined;
       if (orderRow) {
@@ -1430,6 +1635,30 @@ export class ProductionQueueEngine {
     });
   }
 
+  private computeTaskWage(asg: WorkAssignment, technician?: Technician): {
+    amountRp: number;
+    level: TechnicianLevelCode;
+    method: WagePolicyMethod;
+    rateSnapshotRp: number;
+  } {
+    const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings());
+    const method: WagePolicyMethod = settings.wagePolicyMethod ?? 'STAGE_BASED';
+    const level: TechnicianLevelCode = technician?.level ?? 'INTERMEDIATE';
+    const levelRates = settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
+    const techRate = technician?.baseWageRateRp ?? levelRates[level] ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP[level];
+    const stageRate = Math.max(0, asg.wageSnapshotRp);
+
+    if (method === 'TECHNICIAN_BASED') {
+      return { amountRp: techRate, level, method, rateSnapshotRp: techRate };
+    }
+    if (method === 'HYBRID') {
+      const share = Math.max(0, Math.min(100, settings.hybridStageSharePct ?? 50)) / 100;
+      const blended = Math.round(stageRate * share + techRate * (1 - share));
+      return { amountRp: blended, level, method, rateSnapshotRp: blended };
+    }
+    return { amountRp: stageRate, level, method: 'STAGE_BASED', rateSnapshotRp: stageRate };
+  }
+
   private applyApprovalInternal(
     asg: WorkAssignment,
     inspector: WorkshopMember,
@@ -1439,7 +1668,9 @@ export class ProductionQueueEngine {
   ): WorkAssignment {
     const technicians = this.getKv<Technician[]>('technicians', []);
     const techId = asg.technicianId ?? technicians[0]?.id ?? 'tech_01';
-    const techName = asg.technicianName ?? 'Teknisi';
+    const techObj = technicians.find((t) => t.id === techId);
+    const techName = asg.technicianName ?? techObj?.name ?? 'Teknisi';
+    const wageInfo = this.computeTaskWage(asg, techObj);
 
     const qcRecord: QcInspection = {
       id: generateId('qc'),
@@ -1453,7 +1684,7 @@ export class ProductionQueueEngine {
       inspectorId: inspector.id,
       inspectorName: isAuto ? 'Auto QC SOP' : inspector.displayName,
       result: 'APPROVED',
-      notes: notes.trim() || (isAuto ? 'Auto-approved (tahap non-QC)' : 'QC disetujui sesuai standar ReShoes'),
+      notes: notes.trim() || (isAuto ? 'Auto-approved (tahap non-QC)' : 'QC disetujui sesuai standar ReShoes Banjarbaru'),
       rejectionReason: null,
       createdAt: now,
     };
@@ -1461,17 +1692,21 @@ export class ProductionQueueEngine {
       .prepare('INSERT INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
       .run(qcRecord.id, qcRecord.assignmentId, qcRecord.shoeId, qcRecord.createdAt, JSON.stringify(qcRecord));
 
-    // TEST 11: Single earning per assignment_id enforced by UNIQUE constraint
+    // TEST 11: Single earning per assignment_id enforced by UNIQUE constraint (zero double counting)
     const earningRecord: TechnicianEarning = {
       id: generateId('earn'),
       technicianId: techId,
       technicianName: techName,
+      technicianLevel: wageInfo.level,
+      wageMethod: wageInfo.method,
+      wageRateSnapshotRp: wageInfo.rateSnapshotRp,
+      approvalStatus: 'APPROVED',
       assignmentId: asg.id,
       shoeId: asg.shoeId,
       shoeCode: asg.shoeCode,
       serviceName: asg.serviceName,
       stageName: asg.stageName,
-      amountRp: asg.wageSnapshotRp,
+      amountRp: wageInfo.amountRp,
       periodMonth: currentPeriodMonth(now),
       payrollId: null,
       paidStatus: 'UNPAID',
@@ -1495,6 +1730,7 @@ export class ProductionQueueEngine {
     const approvedAsg: WorkAssignment = {
       ...asg,
       status: 'APPROVED',
+      wageSnapshotRp: wageInfo.amountRp,
       completedAtMillis: asg.completedAtMillis ?? now,
       approvedAtMillis: now,
       qcRejectionReason: null,
@@ -1524,6 +1760,8 @@ export class ProductionQueueEngine {
         queueStatus: allStagesApproved ? 'COMPLETED' : shoe.queueStatus ?? 'ACTIVE',
         currentStageIndex: allStagesApproved ? shoe.totalStages : asg.stageOrder + 1,
         recognizedRevenueAtMillis: allStagesApproved ? (shoe.recognizedRevenueAtMillis ?? now) : shoe.recognizedRevenueAtMillis,
+        stageTransitionFlag: !allStagesApproved && Boolean(nextStage),
+        lastStageTransitionAtMillis: !allStagesApproved && Boolean(nextStage) ? now : shoe.lastStageTransitionAtMillis,
         updatedAt: now,
       };
       this.saveShoe(updatedShoe);
@@ -1554,6 +1792,8 @@ export class ProductionQueueEngine {
       assignmentId: asg.id,
       stageCode: asg.stageCode,
       stageName: asg.stageName,
+      previousStageName: asg.stageName,
+      nextStageName: nextStage?.stageName ?? null,
       previousStatus: asg.status,
       newStatus: 'APPROVED',
       actorId: inspector.id,
@@ -1567,7 +1807,7 @@ export class ProductionQueueEngine {
       isAuto ? 'STAGE_AUTO_APPROVE' : 'QC_APPROVE',
       'WorkAssignment',
       asg.id,
-      `${asg.shoeCode} ${asg.stageName} disetujui -> Upah Rp${asg.wageSnapshotRp.toLocaleString('id-ID')} (${techName})`,
+      `${asg.shoeCode} ${asg.stageName} disetujui -> Upah ${wageInfo.method} Rp${wageInfo.amountRp.toLocaleString('id-ID')} (${techName})`,
       {
         workOrderCode: asg.shoeCode,
         stageName: asg.stageName,
@@ -1583,7 +1823,7 @@ export class ProductionQueueEngine {
         shoeCode: asg.shoeCode,
         type: 'QC_APPROVED',
         title: 'QC Disetujui',
-        message: `Order ${asg.shoeCode} (${asg.stageName}) berhasil melewati pemeriksaan QC. Upah Rp${asg.wageSnapshotRp.toLocaleString('id-ID')} tercatat.`,
+        message: `Order ${asg.shoeCode} (${asg.stageName}) berhasil melewati pemeriksaan QC. Upah Rp${wageInfo.amountRp.toLocaleString('id-ID')} tercatat.`,
         idempotencyKey: `qc_approved:${asg.id}`,
         deepLinkScreen: 'production_queue',
       });
@@ -1600,6 +1840,9 @@ export class ProductionQueueEngine {
     notes?: string;
     rejectionReason?: string;
     targetStageId?: string;
+    defectCategory?: ReworkDefectCategory;
+    additionalMaterialCostRp?: number;
+    additionalLaborCostRp?: number;
   }): ServerStateSnapshot {
     const inspector = this.requireManager(params.actorId);
     return this.runTx(() => {
@@ -1618,7 +1861,7 @@ export class ProductionQueueEngine {
         return this.getFullSnapshot();
       }
 
-      const reason = params.rejectionReason?.trim() || 'Hasil belum memenuhi standar QC ReShoes.';
+      const reason = params.rejectionReason?.trim() || 'Hasil belum memenuhi standar QC ReShoes Banjarbaru.';
       const qcRecord: QcInspection = {
         id: generateId('qc'),
         assignmentId: target.id,
@@ -1670,9 +1913,32 @@ export class ProductionQueueEngine {
           status: 'REWORK',
           queueStatus: 'ACTIVE',
           currentStageIndex: reworkTarget.stageOrder,
+          stageTransitionFlag: false,
           updatedAt: now,
         });
       }
+
+      const reworkRecords = this.getKv<ReworkRecord[]>('reworkRecords', []);
+      const newRework: ReworkRecord = {
+        id: generateId('rwk'),
+        shoeId: target.shoeId,
+        shoeCode: target.shoeCode,
+        orderId: target.orderId,
+        originalServiceName: target.serviceName,
+        originalTechnicianId: reworkTarget.technicianId ?? target.technicianId ?? null,
+        originalTechnicianName: reworkTarget.technicianName ?? target.technicianName ?? null,
+        reworkReason: reason,
+        defectCategory: params.defectCategory ?? 'WORKMANSHIP',
+        responsibleTechnicianId: reworkTarget.technicianId ?? target.technicianId ?? null,
+        responsibleTechnicianName: reworkTarget.technicianName ?? target.technicianName ?? null,
+        additionalMaterialCostRp: Math.max(0, Number(params.additionalMaterialCostRp) || 0),
+        additionalLaborCostRp: Math.max(0, Number(params.additionalLaborCostRp) || 0),
+        reworkDateMillis: now,
+        inspectorId: inspector.id,
+        inspectorName: inspector.displayName,
+        createdAt: now,
+      };
+      this.setKv('reworkRecords', [newRework, ...reworkRecords], now);
 
       this.insertStageHistory({
         id: generateId('hist'),
@@ -1998,24 +2264,720 @@ export class ProductionQueueEngine {
     return { createdCount, snapshot: this.getFullSnapshot() };
   }
 
-  recordPosPayment(actorId: string | undefined, orderId: string, additionalPaidRp: number, method: string): ServerStateSnapshot {
+  recordPosPayment(
+    actorId: string | undefined,
+    orderId: string,
+    additionalPaidRp: number,
+    method: string,
+    notes?: string
+  ): ServerStateSnapshot {
     const actor = this.requireManager(actorId);
-    if (additionalPaidRp <= 0) return this.getFullSnapshot();
+    const amount = Math.max(0, Number(additionalPaidRp) || 0);
+    if (amount <= 0) return this.getFullSnapshot();
     return this.runTx(() => {
       const row = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as { data_json: string } | undefined;
       if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
       const order = JSON.parse(row.data_json) as Order;
+      const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+      if (amount > remaining) {
+        throw new QueueEngineError(
+          400,
+          'PAYMENT_EXCEEDS_BALANCE',
+          `Nominal pembayaran (Rp${amount.toLocaleString('id-ID')}) melebihi sisa tagihan (Rp${remaining.toLocaleString('id-ID')}).`
+        );
+      }
       const now = Date.now();
-      const nextPaid = order.amountPaidRp + additionalPaidRp;
-      const nextStatus: OrderPaymentStatus = nextPaid <= 0 ? 'UNPAID' : nextPaid >= order.totalBillRp ? 'PAID' : 'DP';
+      const nextPaid = order.amountPaidRp + amount;
+      const nextStatus: OrderPaymentStatus =
+        nextPaid <= 0 ? 'UNPAID' : nextPaid >= order.totalBillRp ? 'PAID' : order.amountPaidRp > 0 ? 'PARTIAL' : 'DP';
       this.saveOrder({ ...order, amountPaidRp: nextPaid, paymentStatus: nextStatus, paymentMethod: method, updatedAt: now });
+
+      const txs = this.getKv<PaymentTransaction[]>('paymentTransactions', []);
+      const newTx: PaymentTransaction = {
+        id: generateId('ptx'),
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        entityType: order.entityType ?? 'CUSTOMER',
+        customerId: order.customerId ?? null,
+        partnerId: order.partnerId ?? null,
+        transactionType: order.amountPaidRp <= 0 && nextPaid < order.totalBillRp ? 'DP' : 'PAYMENT',
+        amountRp: amount,
+        method: method || 'Tunai',
+        paymentDateMillis: now,
+        notes: notes?.trim() || 'Pembayaran bertahap / pelunasan',
+        reversedTransactionId: null,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        createdAt: now,
+      };
+      this.setKv('paymentTransactions', [newTx, ...txs], now);
+
       this.insertAuditLog(
         actor,
         'RECORD_POS_PAYMENT',
         'Order',
         order.id,
-        `Pembayaran ${order.orderNumber} +Rp${additionalPaidRp.toLocaleString('id-ID')} (${method})`
+        `Pembayaran ${order.orderNumber} +Rp${amount.toLocaleString('id-ID')} (${method})`
       );
+      return this.getFullSnapshot();
+    });
+  }
+
+  reverseOrderPayment(params: {
+    actorId?: string;
+    orderId: string;
+    transactionId: string;
+    reason: string;
+    mode?: 'REFUND' | 'REVERSAL';
+  }): ServerStateSnapshot {
+    const actor = this.requireAdminOrOwner(params.actorId);
+    const reason = (params.reason || '').trim();
+    if (!reason) {
+      throw new QueueEngineError(400, 'REASON_REQUIRED', 'Alasan reversal / refund wajib diisi.');
+    }
+    return this.runTx(() => {
+      const row = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(params.orderId) as { data_json: string } | undefined;
+      if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
+      const order = JSON.parse(row.data_json) as Order;
+
+      const txs = this.getKv<PaymentTransaction[]>('paymentTransactions', []);
+      const orig = txs.find((t) => t.id === params.transactionId && t.orderId === order.id);
+      if (!orig || orig.amountRp <= 0) {
+        throw new QueueEngineError(404, 'PAYMENT_TX_NOT_FOUND', 'Transaksi pembayaran sumber tidak ditemukan.');
+      }
+      const alreadyReversed = txs.some((t) => t.reversedTransactionId === orig.id);
+      if (alreadyReversed) {
+        throw new QueueEngineError(409, 'ALREADY_REVERSED', 'Transaksi pembayaran ini sudah di-reversal sebelumnya.');
+      }
+
+      const now = Date.now();
+      const reversalTx: PaymentTransaction = {
+        id: generateId('ptx'),
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        entityType: order.entityType ?? 'CUSTOMER',
+        customerId: order.customerId ?? null,
+        partnerId: order.partnerId ?? null,
+        transactionType: params.mode === 'REFUND' ? 'REFUND' : 'REVERSAL',
+        amountRp: -Math.abs(orig.amountRp),
+        method: orig.method,
+        paymentDateMillis: now,
+        notes: `${params.mode === 'REFUND' ? 'Refund' : 'Reversal'}: ${reason}`,
+        reversedTransactionId: orig.id,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        createdAt: now,
+      };
+      this.setKv('paymentTransactions', [reversalTx, ...txs], now);
+
+      const nextPaid = Math.max(0, order.amountPaidRp - Math.abs(orig.amountRp));
+      const nextStatus: OrderPaymentStatus =
+        params.mode === 'REFUND' && nextPaid === 0
+          ? 'REFUNDED'
+          : nextPaid <= 0
+            ? 'UNPAID'
+            : nextPaid >= order.totalBillRp
+              ? 'PAID'
+              : 'PARTIAL';
+
+      this.saveOrder({
+        ...order,
+        amountPaidRp: nextPaid,
+        downPaymentRp: Math.min(order.downPaymentRp, nextPaid),
+        paymentStatus: nextStatus,
+        updatedAt: now,
+      });
+
+      this.insertAuditLog(
+        actor,
+        'REVERSE_PAYMENT',
+        'Order',
+        order.id,
+        `Reversal pembayaran ${order.orderNumber} -Rp${Math.abs(orig.amountRp).toLocaleString('id-ID')} (${reason})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateShoeDeadline(params: {
+    actorId?: string;
+    shoeId: string;
+    deadlineMillis: number;
+    reason?: string;
+  }): ServerStateSnapshot {
+    const actor = this.requireAdminOrOwner(params.actorId);
+    return this.runTx(() => {
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(params.shoeId) as { data_json: string } | undefined;
+      if (!sRow) throw new QueueEngineError(404, 'SHOE_NOT_FOUND', 'Sepatu tidak ditemukan.');
+      const shoe = JSON.parse(sRow.data_json) as Shoe;
+      const now = Date.now();
+      const oldDeadline = shoe.deadlineMillis;
+      const nextDeadline = Number(params.deadlineMillis);
+      if (!Number.isFinite(nextDeadline) || nextDeadline <= 0) {
+        throw new QueueEngineError(400, 'INVALID_DEADLINE', 'Timestamp deadline tidak valid.');
+      }
+
+      this.saveShoe({ ...shoe, deadlineMillis: nextDeadline, updatedAt: now });
+      const shoeAssignments = (
+        this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ?').all(shoe.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+      shoeAssignments.forEach((a) => {
+        if (a.status !== 'APPROVED' && a.status !== 'ARCHIVED') {
+          this.saveAssignment({ ...a, deadlineMillis: nextDeadline, updatedAt: now });
+        }
+      });
+
+      this.insertAuditLog(
+        actor,
+        'UPDATE_SHOE_DEADLINE',
+        'Shoe',
+        shoe.id,
+        `Deadline ${shoe.queueCode || shoe.shoeCode} diubah (${new Date(oldDeadline).toISOString()} -> ${new Date(nextDeadline).toISOString()})`,
+        {
+          workOrderCode: shoe.shoeCode,
+          oldValue: String(oldDeadline),
+          newValue: String(nextDeadline),
+          reason: params.reason?.trim() || 'Penyesuaian deadline operasional',
+        }
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertCustomer(actorId: string | undefined, input: Partial<Customer> & { name: string }): { customer: Customer; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    if (!input.name || !input.name.trim()) {
+      throw new QueueEngineError(400, 'INVALID_CUSTOMER', 'Nama customer wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const customers = this.getKv<Customer[]>('customers', []);
+      const idx = input.id ? customers.findIndex((c) => c.id === input.id) : -1;
+      let saved: Customer;
+      let nextCustomers: Customer[];
+
+      if (idx >= 0) {
+        saved = {
+          ...customers[idx],
+          name: input.name.trim(),
+          phone: (input.phone ?? customers[idx].phone).trim(),
+          address: input.address !== undefined ? input.address : customers[idx].address,
+          notes: input.notes !== undefined ? input.notes : customers[idx].notes,
+          segment: input.segment ?? customers[idx].segment,
+          updatedAt: now,
+        };
+        nextCustomers = customers.map((c, i) => (i === idx ? saved : c));
+      } else {
+        const id = input.id || generateId('cust');
+        const customerCode = input.customerCode || `CUST-${String(customers.length + 1).padStart(4, '0')}`;
+        saved = {
+          id,
+          customerCode,
+          name: input.name.trim(),
+          phone: (input.phone ?? '').trim(),
+          address: input.address ?? null,
+          firstTxAt: null,
+          lastTxAt: null,
+          totalOrders: 0,
+          totalPairs: 0,
+          totalSpentRp: 0,
+          segment: input.segment ?? 'NEW',
+          notes: input.notes ?? null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        nextCustomers = [saved, ...customers];
+      }
+      this.setKv('customers', nextCustomers, now);
+      this.insertAuditLog(actor, idx >= 0 ? 'UPDATE_CUSTOMER' : 'CREATE_CUSTOMER', 'Customer', saved.id, `${saved.customerCode} • ${saved.name}`);
+      return { customer: saved, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  deleteCustomer(actorId: string | undefined, customerId: string): ServerStateSnapshot {
+    const actor = this.requireAdminOrOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const customers = this.getKv<Customer[]>('customers', []);
+      const target = customers.find((c) => c.id === customerId);
+      if (!target) throw new QueueEngineError(404, 'CUSTOMER_NOT_FOUND', 'Customer tidak ditemukan.');
+      this.setKv('customers', customers.filter((c) => c.id !== customerId), now);
+      this.insertAuditLog(actor, 'DELETE_CUSTOMER', 'Customer', customerId, `Hapus customer ${target.name}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertPartner(actorId: string | undefined, input: Partial<Partner> & { partnerName: string }): { partner: Partner; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    if (!input.partnerName || !input.partnerName.trim()) {
+      throw new QueueEngineError(400, 'INVALID_PARTNER', 'Nama mitra wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const partners = this.getKv<Partner[]>('partners', []);
+      const idx = input.id ? partners.findIndex((p) => p.id === input.id) : -1;
+      let saved: Partner;
+      let nextPartners: Partner[];
+
+      if (idx >= 0) {
+        const cur = partners[idx];
+        saved = {
+          ...cur,
+          partnerName: input.partnerName.trim(),
+          contactPerson: (input.contactPerson ?? cur.contactPerson).trim(),
+          phone: (input.phone ?? cur.phone).trim(),
+          address: input.address !== undefined ? input.address : cur.address,
+          partnerType: input.partnerType ?? cur.partnerType,
+          paymentTerms: (input.paymentTerms ?? cur.paymentTerms).trim() || 'Tempo 7 Hari',
+          status: input.status ?? cur.status,
+          notes: input.notes !== undefined ? input.notes : cur.notes,
+          pricingRules: input.pricingRules ?? cur.pricingRules,
+          updatedAt: now,
+        };
+        nextPartners = partners.map((p, i) => (i === idx ? saved : p));
+      } else {
+        const id = input.id || generateId('mtr');
+        const partnerCode = input.partnerCode || `MTR-${String(partners.length + 1).padStart(3, '0')}`;
+        saved = {
+          id,
+          partnerCode,
+          partnerName: input.partnerName.trim(),
+          contactPerson: (input.contactPerson ?? '').trim(),
+          phone: (input.phone ?? '').trim(),
+          address: input.address ?? null,
+          partnerType: input.partnerType ?? 'RESELLER',
+          paymentTerms: (input.paymentTerms ?? 'Tempo 7 Hari').trim(),
+          status: input.status ?? 'ACTIVE',
+          notes: input.notes ?? null,
+          pricingRules: input.pricingRules ?? [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        nextPartners = [saved, ...partners];
+      }
+      this.setKv('partners', nextPartners, now);
+      this.insertAuditLog(actor, idx >= 0 ? 'UPDATE_PARTNER' : 'CREATE_PARTNER', 'Partner', saved.id, `${saved.partnerCode} • ${saved.partnerName}`);
+      return { partner: saved, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  deletePartner(actorId: string | undefined, partnerId: string): ServerStateSnapshot {
+    const actor = this.requireAdminOrOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const partners = this.getKv<Partner[]>('partners', []);
+      const target = partners.find((p) => p.id === partnerId);
+      if (!target) throw new QueueEngineError(404, 'PARTNER_NOT_FOUND', 'Mitra tidak ditemukan.');
+      this.setKv('partners', partners.filter((p) => p.id !== partnerId), now);
+      this.insertAuditLog(actor, 'DELETE_PARTNER', 'Partner', partnerId, `Hapus mitra ${target.partnerName}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  addPairInventoryUsage(params: {
+    actorId?: string;
+    shoeId: string;
+    inventoryItemId: string;
+    quantityUsed: number;
+    unit?: string;
+    status?: PairInventoryUsageStatus;
+    notes?: string;
+  }): ServerStateSnapshot {
+    const actor = this.requireActor(params.actorId);
+    const qty = Number(params.quantityUsed) || 0;
+    if (qty <= 0) {
+      throw new QueueEngineError(400, 'INVALID_QUANTITY', 'Jumlah pemakaian barang harus lebih dari 0.');
+    }
+
+    return this.runTx(() => {
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(params.shoeId) as { data_json: string } | undefined;
+      if (!sRow) throw new QueueEngineError(404, 'SHOE_NOT_FOUND', 'Pair sepatu tidak ditemukan.');
+      const shoe = JSON.parse(sRow.data_json) as Shoe;
+
+      const items = this.getKv<InventoryItem[]>('inventoryItems', []);
+      const itemIdx = items.findIndex((i) => i.id === params.inventoryItemId);
+      if (itemIdx < 0) throw new QueueEngineError(404, 'INVENTORY_NOT_FOUND', 'Barang inventory tidak ditemukan.');
+      const item = items[itemIdx];
+
+      const status: PairInventoryUsageStatus = params.status ?? 'CONSUMED';
+      const deductsStock = status === 'ISSUED' || status === 'CONSUMED';
+      const countsAsHpp = status === 'CONSUMED';
+
+      const now = Date.now();
+      const stockBefore = item.currentStock;
+      if (deductsStock && stockBefore < qty) {
+        throw new QueueEngineError(
+          409,
+          'INSUFFICIENT_STOCK',
+          `Stok ${item.name} tidak mencukupi (tersedia ${stockBefore} ${item.unit}, diminta ${qty}).`
+        );
+      }
+
+      const stockAfter = deductsStock ? stockBefore - qty : stockBefore;
+      const totalCostRp = Math.round(qty * item.unitCostRp);
+      const updatedItems = [...items];
+      if (deductsStock) {
+        updatedItems[itemIdx] = { ...item, currentStock: stockAfter, updatedAt: now };
+        this.setKv('inventoryItems', updatedItems, now);
+
+        const movements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+        this.setKv(
+          'inventoryMovements',
+          [
+            {
+              id: generateId('mov'),
+              itemId: item.id,
+              itemName: item.name,
+              movementType: 'STOCK_OUT_ORDER',
+              quantityDelta: -qty,
+              stockBefore,
+              stockAfter,
+              unitCostRp: item.unitCostRp,
+              referenceOrderId: shoe.orderId,
+              referenceOrderNumber: shoe.orderNumber,
+              referenceShoeCode: shoe.shoeCode,
+              notes: params.notes?.trim() || `Pemakaian ${status} pada pair ${shoe.queueCode || shoe.shoeCode}`,
+              actorUid: actor.id,
+              actorName: actor.displayName,
+              createdAt: now,
+            },
+            ...movements,
+          ],
+          now
+        );
+      }
+
+      const usage: PairInventoryUsage = {
+        id: generateId('piu'),
+        orderId: shoe.orderId,
+        orderNumber: shoe.orderNumber,
+        shoeId: shoe.id,
+        shoeCode: shoe.shoeCode,
+        inventoryItemId: item.id,
+        inventoryItemName: item.name,
+        unit: params.unit?.trim() || item.unit,
+        quantityUsed: qty,
+        unitCostRp: item.unitCostRp,
+        totalCostRp,
+        stockBefore,
+        stockAfter,
+        status,
+        notes: params.notes?.trim() || null,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const usages = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+      this.setKv('pairInventoryUsage', [usage, ...usages], now);
+
+      if (countsAsHpp) {
+        this.saveShoe({
+          ...shoe,
+          directMaterialCostRp: Math.max(0, shoe.directMaterialCostRp + totalCostRp),
+          updatedAt: now,
+        });
+      }
+
+      this.insertAuditLog(
+        actor,
+        'PAIR_INVENTORY_USAGE',
+        'Shoe',
+        shoe.id,
+        `Pair ${shoe.shoeCode} memakai ${qty} ${usage.unit} ${item.name} (${status}) -> ${totalCostRp.toLocaleString('id-ID')}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  updatePairInventoryUsageStatus(params: {
+    actorId?: string;
+    usageId: string;
+    status: PairInventoryUsageStatus;
+    notes?: string;
+  }): ServerStateSnapshot {
+    const actor = this.requireActor(params.actorId);
+    return this.runTx(() => {
+      const usages = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+      const uIdx = usages.findIndex((u) => u.id === params.usageId);
+      if (uIdx < 0) throw new QueueEngineError(404, 'USAGE_NOT_FOUND', 'Catatan pemakaian bahan tidak ditemukan.');
+      const cur = usages[uIdx];
+      if (cur.status === params.status) return this.getFullSnapshot();
+
+      const wasDeducted = cur.status === 'ISSUED' || cur.status === 'CONSUMED';
+      const willDeduct = params.status === 'ISSUED' || params.status === 'CONSUMED';
+      const wasConsumed = cur.status === 'CONSUMED';
+      const willConsume = params.status === 'CONSUMED';
+
+      const now = Date.now();
+      const items = this.getKv<InventoryItem[]>('inventoryItems', []);
+      const itemIdx = items.findIndex((i) => i.id === cur.inventoryItemId);
+      let stockBefore = cur.stockBefore;
+      let stockAfter = cur.stockAfter;
+
+      if (itemIdx >= 0) {
+        const item = items[itemIdx];
+        if (!wasDeducted && willDeduct) {
+          if (item.currentStock < cur.quantityUsed) {
+            throw new QueueEngineError(409, 'INSUFFICIENT_STOCK', `Stok ${item.name} tidak mencukupi.`);
+          }
+          stockBefore = item.currentStock;
+          stockAfter = stockBefore - cur.quantityUsed;
+          const nextItems = [...items];
+          nextItems[itemIdx] = { ...item, currentStock: stockAfter, updatedAt: now };
+          this.setKv('inventoryItems', nextItems, now);
+          const movements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+          this.setKv(
+            'inventoryMovements',
+            [
+              {
+                id: generateId('mov'),
+                itemId: item.id,
+                itemName: item.name,
+                movementType: 'STOCK_OUT_ORDER',
+                quantityDelta: -cur.quantityUsed,
+                stockBefore,
+                stockAfter,
+                unitCostRp: cur.unitCostRp,
+                referenceOrderId: cur.orderId,
+                referenceOrderNumber: cur.orderNumber,
+                referenceShoeCode: cur.shoeCode,
+                notes: params.notes?.trim() || `Konfirmasi ${params.status} pada ${cur.shoeCode}`,
+                actorUid: actor.id,
+                actorName: actor.displayName,
+                createdAt: now,
+              },
+              ...movements,
+            ],
+            now
+          );
+        } else if (wasDeducted && !willDeduct) {
+          stockBefore = item.currentStock;
+          stockAfter = stockBefore + cur.quantityUsed;
+          const nextItems = [...items];
+          nextItems[itemIdx] = { ...item, currentStock: stockAfter, updatedAt: now };
+          this.setKv('inventoryItems', nextItems, now);
+          const movements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+          this.setKv(
+            'inventoryMovements',
+            [
+              {
+                id: generateId('mov'),
+                itemId: item.id,
+                itemName: item.name,
+                movementType: 'ADJUSTMENT',
+                quantityDelta: cur.quantityUsed,
+                stockBefore,
+                stockAfter,
+                unitCostRp: cur.unitCostRp,
+                referenceOrderId: cur.orderId,
+                referenceOrderNumber: cur.orderNumber,
+                referenceShoeCode: cur.shoeCode,
+                notes: params.notes?.trim() || `Reversal / pengembalian stok (${params.status}) dari ${cur.shoeCode}`,
+                actorUid: actor.id,
+                actorName: actor.displayName,
+                createdAt: now,
+              },
+              ...movements,
+            ],
+            now
+          );
+        }
+      }
+
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(cur.shoeId) as { data_json: string } | undefined;
+      if (sRow) {
+        const shoe = JSON.parse(sRow.data_json) as Shoe;
+        let nextMatCost = shoe.directMaterialCostRp;
+        if (!wasConsumed && willConsume) nextMatCost += cur.totalCostRp;
+        if (wasConsumed && !willConsume) nextMatCost = Math.max(0, nextMatCost - cur.totalCostRp);
+        if (nextMatCost !== shoe.directMaterialCostRp) {
+          this.saveShoe({ ...shoe, directMaterialCostRp: nextMatCost, updatedAt: now });
+        }
+      }
+
+      const nextUsages = usages.map((u, i) =>
+        i === uIdx
+          ? {
+              ...u,
+              status: params.status,
+              stockBefore,
+              stockAfter,
+              notes: params.notes?.trim() || u.notes,
+              updatedAt: now,
+            }
+          : u
+      );
+      this.setKv('pairInventoryUsage', nextUsages, now);
+      this.insertAuditLog(
+        actor,
+        'UPDATE_PAIR_INVENTORY_STATUS',
+        'Shoe',
+        cur.shoeId,
+        `${cur.shoeCode} ${cur.inventoryItemName}: ${cur.status} -> ${params.status}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  requestHold(params: {
+    actorId?: string;
+    shoeId: string;
+    reason: string;
+    requestedDurationMinutes: number;
+  }): { request: HoldRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(params.actorId);
+    const reason = (params.reason || '').trim();
+    if (!reason) {
+      throw new QueueEngineError(400, 'REASON_REQUIRED', 'Alasan pengajuan Hold wajib diisi.');
+    }
+    const duration = Math.max(15, Number(params.requestedDurationMinutes) || 60);
+
+    return this.runTx(() => {
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(params.shoeId) as { data_json: string } | undefined;
+      if (!sRow) throw new QueueEngineError(404, 'SHOE_NOT_FOUND', 'Pair sepatu tidak ditemukan.');
+      const shoe = JSON.parse(sRow.data_json) as Shoe;
+
+      const technicians = this.getKv<Technician[]>('technicians', []);
+      const tech = technicians.find((t) => t.id === actor.linkedTechnicianId || t.linkedAccountId === actor.id);
+
+      const now = Date.now();
+      const reqRecord: HoldRequest = {
+        id: generateId('hreq'),
+        shoeId: shoe.id,
+        shoeCode: shoe.shoeCode,
+        orderId: shoe.orderId,
+        orderNumber: shoe.orderNumber,
+        technicianId: tech?.id ?? actor.id,
+        technicianName: tech?.name ?? actor.displayName,
+        requestedByAccountId: actor.id,
+        reason,
+        requestedDurationMinutes: duration,
+        status: 'PENDING',
+        reviewedById: null,
+        reviewedByName: null,
+        reviewNotes: null,
+        reviewedAt: null,
+        releasedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const existing = this.getKv<HoldRequest[]>('holdRequests', []);
+      this.setKv('holdRequests', [reqRecord, ...existing], now);
+
+      this.notifyManagers({
+        workOrderId: shoe.id,
+        shoeCode: shoe.shoeCode,
+        type: 'HOLD',
+        title: 'Pengajuan Hold Baru',
+        message: `${reqRecord.technicianName} mengajukan Hold untuk ${shoe.queueCode || shoe.shoeCode} (${duration} mnt): ${reason}`,
+        keyPrefix: `hold_req:${reqRecord.id}`,
+        deepLinkScreen: 'production_control_center',
+      });
+
+      this.insertAuditLog(
+        actor,
+        'REQUEST_HOLD',
+        'HoldRequest',
+        reqRecord.id,
+        `${reqRecord.technicianName} mengajukan Hold ${shoe.shoeCode} (${duration} mnt): ${reason}`
+      );
+      return { request: reqRecord, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  reviewHoldRequest(params: {
+    actorId?: string;
+    requestId: string;
+    decision: 'APPROVED' | 'REJECTED';
+    reviewNotes?: string;
+  }): ServerStateSnapshot {
+    const reviewer = this.requireAdminOrOwner(params.actorId);
+    return this.runTx(() => {
+      const requests = this.getKv<HoldRequest[]>('holdRequests', []);
+      const idx = requests.findIndex((r) => r.id === params.requestId);
+      if (idx < 0) throw new QueueEngineError(404, 'HOLD_REQUEST_NOT_FOUND', 'Pengajuan Hold tidak ditemukan.');
+      const req = requests[idx];
+
+      if (req.requestedByAccountId === reviewer.id) {
+        throw new QueueEngineError(403, 'FORBIDDEN_SELF_APPROVAL', 'Pengaju Hold tidak diizinkan menyetujui pengajuannya sendiri.');
+      }
+      if (req.status !== 'PENDING') {
+        throw new QueueEngineError(409, 'HOLD_REQUEST_ALREADY_REVIEWED', 'Pengajuan Hold ini sudah ditinjau.');
+      }
+
+      const now = Date.now();
+      const notes = params.reviewNotes?.trim() || req.reason;
+      const updatedReq: HoldRequest = {
+        ...req,
+        status: params.decision,
+        reviewedById: reviewer.id,
+        reviewedByName: reviewer.displayName,
+        reviewNotes: notes,
+        reviewedAt: now,
+        updatedAt: now,
+      };
+      this.setKv(
+        'holdRequests',
+        requests.map((r, i) => (i === idx ? updatedReq : r)),
+        now
+      );
+
+      if (params.decision === 'APPROVED') {
+        const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(req.shoeId) as { data_json: string } | undefined;
+        if (sRow) {
+          const shoe = JSON.parse(sRow.data_json) as Shoe;
+          this.saveShoe({
+            ...shoe,
+            queueStatus: 'HOLD',
+            holdReason: req.reason,
+            heldById: reviewer.id,
+            heldAtMillis: now,
+            updatedAt: now,
+          });
+        }
+        this.recomputeAllStageQueues();
+      }
+
+      this.emitNotification({
+        userId: req.requestedByAccountId,
+        workOrderId: req.shoeId,
+        shoeCode: req.shoeCode,
+        type: params.decision === 'APPROVED' ? 'HOLD_APPROVED' : 'HOLD_REJECTED',
+        title: params.decision === 'APPROVED' ? 'Pengajuan Hold Disetujui' : 'Pengajuan Hold Ditolak',
+        message: `${req.shoeCode}: ${params.decision === 'APPROVED' ? 'Disetujui masuk status HOLD' : 'Ditolak'} oleh ${reviewer.displayName} (${notes}).`,
+        idempotencyKey: `hold_decision:${req.id}:${params.decision}`,
+        deepLinkScreen: 'production_queue',
+      });
+
+      this.insertAuditLog(
+        reviewer,
+        params.decision === 'APPROVED' ? 'APPROVE_HOLD_REQUEST' : 'REJECT_HOLD_REQUEST',
+        'HoldRequest',
+        req.id,
+        `${reviewer.displayName} ${params.decision} Hold ${req.shoeCode}: ${notes}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  addGoogleSyncLog(
+    actorId: string | undefined,
+    entry: Omit<GoogleSyncLog, 'id' | 'actorId' | 'actorName' | 'createdAt'>
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const logs = this.getKv<GoogleSyncLog[]>('googleSyncLogs', []);
+      const nextLog: GoogleSyncLog = {
+        ...entry,
+        id: generateId('gsync'),
+        actorId: actor.id,
+        actorName: actor.displayName,
+        createdAt: now,
+      };
+      this.setKv('googleSyncLogs', [nextLog, ...logs].slice(0, 100), now);
+      this.insertAuditLog(actor, 'GOOGLE_WORKSPACE_SYNC', 'GoogleSyncLog', nextLog.id, `${nextLog.syncType}: ${nextLog.message}`);
       return this.getFullSnapshot();
     });
   }
@@ -2363,6 +3325,10 @@ export class ProductionQueueEngine {
       const now = Date.now();
       this.setKv('settings', createDefaultSystemSettings(now), now);
       this.setKv('inventoryMovements', [], now);
+      this.setKv('pairInventoryUsage', [], now);
+      this.setKv('paymentTransactions', [], now);
+      this.setKv('holdRequests', [], now);
+      this.setKv('reworkRecords', [], now);
       this.setKv('workPhotos', [], now);
       this.setKv('orderPhotos', [], now);
       this.setKv('payrolls', [], now);

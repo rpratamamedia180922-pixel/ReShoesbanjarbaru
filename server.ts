@@ -5,7 +5,14 @@ import express, { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import { ProductionQueueEngine, QueueEngineError, ServerStateSnapshot } from './server/queueEngine.ts';
-import { OrderPhotoDocType, OrderStatus, PhotoType, ShoeQueueStatus } from './src/types/models.ts';
+import {
+  OrderPhotoDocType,
+  OrderStatus,
+  PairInventoryUsageStatus,
+  PhotoType,
+  ReworkDefectCategory,
+  ShoeQueueStatus,
+} from './src/types/models.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -129,9 +136,26 @@ app.post('/api/orders', (req, res) => {
 
 app.post('/api/orders/:id/payment', (req, res) => {
   try {
-    const { additionalPaidRp, method } = req.body as { additionalPaidRp: number; method: string };
-    const snapshot = queueEngine.recordPosPayment(actorIdFromReq(req), req.params.id, Number(additionalPaidRp), String(method || 'Tunai'));
+    const { additionalPaidRp, method, notes } = req.body as { additionalPaidRp: number; method: string; notes?: string };
+    const snapshot = queueEngine.recordPosPayment(actorIdFromReq(req), req.params.id, Number(additionalPaidRp), String(method || 'Tunai'), notes);
     broadcastSnapshot('order:payment', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/orders/:id/payment/reverse', (req, res) => {
+  try {
+    const { transactionId, reason, mode } = req.body as { transactionId: string; reason: string; mode?: 'REFUND' | 'REVERSAL' };
+    const snapshot = queueEngine.reverseOrderPayment({
+      actorId: actorIdFromReq(req),
+      orderId: req.params.id,
+      transactionId,
+      reason,
+      mode,
+    });
+    broadcastSnapshot('order:payment_reversed', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -167,6 +191,149 @@ app.patch('/api/shoes/:id/financials', (req, res) => {
     const { posPriceRp, directMaterialCostRp } = req.body as { posPriceRp: number; directMaterialCostRp: number };
     const snapshot = queueEngine.updateShoeFinancials(actorIdFromReq(req), req.params.id, Number(posPriceRp), Number(directMaterialCostRp));
     broadcastSnapshot('shoe:financials', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/shoes/:id/deadline', (req, res) => {
+  try {
+    const { deadlineMillis, reason } = req.body as { deadlineMillis: number; reason?: string };
+    const snapshot = queueEngine.updateShoeDeadline({
+      actorId: actorIdFromReq(req),
+      shoeId: req.params.id,
+      deadlineMillis: Number(deadlineMillis),
+      reason,
+    });
+    broadcastSnapshot('shoe:deadline', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/shoes/:id/inventory', (req, res) => {
+  try {
+    const { inventoryItemId, quantityUsed, unit, status, notes } = req.body as {
+      inventoryItemId: string;
+      quantityUsed: number;
+      unit?: string;
+      status?: PairInventoryUsageStatus;
+      notes?: string;
+    };
+    const snapshot = queueEngine.addPairInventoryUsage({
+      actorId: actorIdFromReq(req),
+      shoeId: req.params.id,
+      inventoryItemId,
+      quantityUsed: Number(quantityUsed),
+      unit,
+      status,
+      notes,
+    });
+    broadcastSnapshot('shoe:inventory', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/inventory-usage/:id/status', (req, res) => {
+  try {
+    const { status, notes } = req.body as { status: PairInventoryUsageStatus; notes?: string };
+    const snapshot = queueEngine.updatePairInventoryUsageStatus({
+      actorId: actorIdFromReq(req),
+      usageId: req.params.id,
+      status,
+      notes,
+    });
+    broadcastSnapshot('inventory_usage:status', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/customers', (req, res) => {
+  try {
+    const result = queueEngine.upsertCustomer(actorIdFromReq(req), req.body);
+    broadcastSnapshot('customer:saved', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/customers/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.deleteCustomer(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('customer:deleted', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/partners', (req, res) => {
+  try {
+    const result = queueEngine.upsertPartner(actorIdFromReq(req), req.body);
+    broadcastSnapshot('partner:saved', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/partners/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.deletePartner(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('partner:deleted', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hold-requests', (req, res) => {
+  try {
+    const { shoeId, reason, requestedDurationMinutes } = req.body as {
+      shoeId: string;
+      reason: string;
+      requestedDurationMinutes: number;
+    };
+    const result = queueEngine.requestHold({
+      actorId: actorIdFromReq(req),
+      shoeId,
+      reason,
+      requestedDurationMinutes: Number(requestedDurationMinutes),
+    });
+    broadcastSnapshot('hold_request:created', result.snapshot);
+    res.status(201).json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hold-requests/:id/review', (req, res) => {
+  try {
+    const { decision, reviewNotes } = req.body as { decision: 'APPROVED' | 'REJECTED'; reviewNotes?: string };
+    const snapshot = queueEngine.reviewHoldRequest({
+      actorId: actorIdFromReq(req),
+      requestId: req.params.id,
+      decision,
+      reviewNotes,
+    });
+    broadcastSnapshot('hold_request:reviewed', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/google-sync/log', (req, res) => {
+  try {
+    const snapshot = queueEngine.addGoogleSyncLog(actorIdFromReq(req), req.body);
+    broadcastSnapshot('google_sync:logged', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -255,12 +422,24 @@ app.post('/api/queue/complete', (req, res) => {
 app.post('/api/queue/qc', (req, res) => {
   try {
     const actorId = actorIdFromReq(req) ?? '';
-    const { assignmentId, approved, notes, rejectionReason, targetStageId } = req.body as {
+    const {
+      assignmentId,
+      approved,
+      notes,
+      rejectionReason,
+      targetStageId,
+      defectCategory,
+      additionalMaterialCostRp,
+      additionalLaborCostRp,
+    } = req.body as {
       assignmentId: string;
       approved: boolean;
       notes?: string;
       rejectionReason?: string;
       targetStageId?: string;
+      defectCategory?: ReworkDefectCategory;
+      additionalMaterialCostRp?: number;
+      additionalLaborCostRp?: number;
     };
     const snapshot = queueEngine.qcDecision({
       actorId,
@@ -269,6 +448,9 @@ app.post('/api/queue/qc', (req, res) => {
       notes,
       rejectionReason,
       targetStageId,
+      defectCategory,
+      additionalMaterialCostRp: additionalMaterialCostRp !== undefined ? Number(additionalMaterialCostRp) : undefined,
+      additionalLaborCostRp: additionalLaborCostRp !== undefined ? Number(additionalLaborCostRp) : undefined,
     });
     broadcastSnapshot('queue:qc', snapshot);
     res.json({ snapshot });
@@ -405,7 +587,7 @@ app.post('/api/archive/execute-reset', (req, res) => {
   }
 });
 
-const SYSTEM_INSTRUCTION = `Anda adalah Senior Financial Controller & Business Advisor profesional untuk Owner ReShoes Shoecare.
+const SYSTEM_INSTRUCTION = `Anda adalah Senior Financial Controller & Business Advisor profesional untuk Owner ReShoes Banjarbaru.
 ATURAN KETAT:
 1. Gunakan HANYA angka riil yang diberikan dalam data. JANGAN PERNAH mengarang atau mengasumsikan angka baru.
 2. Jika suatu pos bernilai Rp0 atau data belum lengkap, nyatakan secara jujur dan jelas.
@@ -446,7 +628,7 @@ app.post('/api/owner/ai-analysis', async (req, res) => {
       },
     });
 
-    const prompt = `Berikut data keuangan & operasional aktual ReShoes yang telah terverifikasi (akrual, bebas double-counting):
+    const prompt = `Berikut data keuangan & operasional aktual ReShoes Banjarbaru yang telah terverifikasi (akrual, bebas double-counting):
 ${payload}
 
 Susun narasi analisis keuangan eksekutif sesuai kerangka What Happened, So What, Why It Happened, dan Now What dalam 8 bagian wajib.`;

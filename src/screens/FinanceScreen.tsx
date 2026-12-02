@@ -20,7 +20,13 @@ import {
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
-import { PAYROLL_STATUS_LABELS, Payroll, PayrollStatus } from '../types/models';
+import {
+  PAYROLL_STATUS_LABELS,
+  Payroll,
+  PayrollStatus,
+  TECHNICIAN_LEVEL_LABELS,
+  WAGE_POLICY_METHOD_LABELS,
+} from '../types/models';
 import {
   compressImageFileToDataUrl,
   currentPeriodMonth,
@@ -88,7 +94,7 @@ export const FinanceScreen: React.FC = () => {
     <div className="space-y-6">
       <SectionHeader
         title={isManager ? 'Keuangan & Payroll Teknisi' : 'Upah & Slip Gaji Saya'}
-        subtitle={`Periode ${formatPeriodMonthLabel(selectedMonth)} • Upah terbit otomatis saat QC disetujui`}
+        subtitle={`Periode ${formatPeriodMonthLabel(selectedMonth)} • Upah terbit otomatis saat QC disetujui (${WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'STAGE_BASED']})`}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <select
@@ -302,10 +308,11 @@ export const FinanceScreen: React.FC = () => {
                 <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)] text-[11px] font-bold uppercase text-[var(--text-muted)]">
                   <th className="px-4 py-3">Sepatu</th>
                   <th className="px-4 py-3">Layanan & Tahap</th>
-                  <th className="px-4 py-3">Teknisi</th>
+                  <th className="px-4 py-3">Teknisi & Level</th>
+                  <th className="px-4 py-3">Metode & Snapshot</th>
                   <th className="px-4 py-3">Tanggal</th>
                   <th className="px-4 py-3 text-right">Nominal</th>
-                  <th className="px-4 py-3 text-center">Status</th>
+                  <th className="px-4 py-3 text-center">Approval / Bayar</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--divider-subtle)]">
@@ -318,11 +325,30 @@ export const FinanceScreen: React.FC = () => {
                         <div className="font-semibold">{e.stageName}</div>
                         <div className="text-[11px] text-[var(--text-muted)]">{e.serviceName}</div>
                       </td>
-                      <td className="px-4 py-3">{e.technicianName}</td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold">{e.technicianName}</div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {TECHNICIAN_LEVEL_LABELS[e.technicianLevel ?? 'JUNIOR']}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-[11px] font-semibold">
+                          {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'STAGE_BASED']}
+                        </div>
+                        <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                          Snapshot: {formatRupiah(e.wageRateSnapshotRp ?? e.amountRp)}
+                        </div>
+                      </td>
                       <td className="px-4 py-3 text-[var(--text-muted)]">{formatDateTime(e.earnedAtMillis)}</td>
                       <td className="font-mono-num px-4 py-3 text-right font-bold">{formatRupiah(e.amountRp)}</td>
                       <td className="px-4 py-3 text-center">
-                        <StatusBadge label={badge.label} tone={badge.tone} />
+                        <div className="flex flex-col items-center gap-1">
+                          <StatusBadge
+                            label={e.approvalStatus ?? 'APPROVED'}
+                            tone={e.approvalStatus === 'PENDING_APPROVAL' ? 'warning' : 'info'}
+                          />
+                          <StatusBadge label={badge.label} tone={badge.tone} />
+                        </div>
                       </td>
                     </tr>
                   );

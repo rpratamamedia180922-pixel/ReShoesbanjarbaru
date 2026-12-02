@@ -25,7 +25,7 @@ import {
 } from '../components/SharedComponents';
 import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import { useReShoes } from '../store/ReShoesContext';
-import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog } from '../types/models';
+import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod } from '../types/models';
 import { formatDateTime } from '../utils/formatters';
 
 export const AuditAndProfileScreen: React.FC = () => {
@@ -67,11 +67,21 @@ export const AuditAndProfileScreen: React.FC = () => {
     maxTasks?: string;
     driveWebAppUrl?: string;
     driveRootFolderId?: string;
+    googleSheetId?: string;
+    slaIncludeHoldTime?: boolean;
+    deadlineWarningHours?: string;
+    deadlineCriticalHours?: string;
+    wagePolicyMethod?: WagePolicyMethod;
   }>({});
   const shopName = settingsDraft.shopName ?? state.settings.shopName;
   const maxTasks = settingsDraft.maxTasks ?? String(state.settings.maxActiveTasksPerTech);
   const driveWebAppUrl = settingsDraft.driveWebAppUrl ?? state.settings.driveWebAppUrl ?? '';
   const driveRootFolderId = settingsDraft.driveRootFolderId ?? state.settings.driveRootFolderId ?? '';
+  const googleSheetId = settingsDraft.googleSheetId ?? state.settings.googleSheetId ?? '';
+  const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
+  const deadlineWarningHours = settingsDraft.deadlineWarningHours ?? String(state.settings.deadlineWarningHours ?? 24);
+  const deadlineCriticalHours = settingsDraft.deadlineCriticalHours ?? String(state.settings.deadlineCriticalHours ?? 6);
+  const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
@@ -108,10 +118,15 @@ export const AuditAndProfileScreen: React.FC = () => {
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     updateSystemSettings({
-      shopName: shopName.trim() || 'ReShoes Flagship Workshop',
+      shopName: shopName.trim() || 'ReShoes Banjarbaru',
       maxActiveTasksPerTech: Math.max(1, Math.min(10, Number(maxTasks) || 2)),
       driveWebAppUrl: driveWebAppUrl.trim() || null,
       driveRootFolderId: driveRootFolderId.trim() || null,
+      googleSheetId: googleSheetId.trim() || null,
+      slaIncludeHoldTime,
+      deadlineWarningHours: Math.max(1, Number(deadlineWarningHours) || 24),
+      deadlineCriticalHours: Math.max(1, Number(deadlineCriticalHours) || 6),
+      wagePolicyMethod,
     });
     setSettingsDraft({});
   };
@@ -176,7 +191,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     <div className="space-y-6">
       <SectionHeader
         title="Akun, Tampilan & Jejak Audit"
-        subtitle="Kelola profil sesi aktif, tema ReShoes Atelier, slot akun workshop (maks. 6), & riwayat audit permanen."
+        subtitle="Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun workshop (maks. 6), kebijakan SLA, & jejak audit permanen."
       />
 
       {/* Profile + Appearance */}
@@ -215,15 +230,15 @@ export const AuditAndProfileScreen: React.FC = () => {
         </ReShoesCard>
 
         <ReShoesCard className="space-y-3">
-          <h3 className="text-sm font-extrabold">Preferensi Tema ReShoes Atelier</h3>
+          <h3 className="text-sm font-extrabold">Preferensi Tema ReShoes Banjarbaru</h3>
           <p className="text-xs text-[var(--text-secondary)]">
-            Pilih mode tampilan Light Workshop, Dark Atelier, atau ikuti preferensi sistem perangkat Anda.
+            Pilih mode tampilan Light Workshop, Dark Bento Glass, atau ikuti preferensi sistem perangkat Anda.
           </p>
           <div className="grid grid-cols-3 gap-2 pt-1">
             {(
               [
                 { mode: 'light' as AppearanceMode, label: 'Terang', sub: 'Workshop Bright', icon: <Sun className="h-4 w-4" /> },
-                { mode: 'dark' as AppearanceMode, label: 'Gelap', sub: 'Dark Atelier', icon: <Moon className="h-4 w-4" /> },
+                { mode: 'dark' as AppearanceMode, label: 'Gelap', sub: 'Dark Bento', icon: <Moon className="h-4 w-4" /> },
                 { mode: 'system' as AppearanceMode, label: 'Sistem', sub: 'Otomatis OS', icon: <Monitor className="h-4 w-4" /> },
               ]
             ).map((opt) => {
@@ -362,6 +377,62 @@ export const AuditAndProfileScreen: React.FC = () => {
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
+              <div>
+                <label className="mb-1 block font-semibold">Google Spreadsheet ID Sinkronisasi Customer</label>
+                <input
+                  type="text"
+                  value={googleSheetId}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, googleSheetId: e.target.value }))}
+                  placeholder="Otomatis terisi saat buat Sheet baru atau tempel Sheet ID..."
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block font-semibold">Ambang Warning (Jam)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={deadlineWarningHours}
+                    onChange={(e) => setSettingsDraft((prev) => ({ ...prev, deadlineWarningHours: e.target.value }))}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold">Ambang Critical (Jam)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={deadlineCriticalHours}
+                    onChange={(e) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalHours: e.target.value }))}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold">Kebijakan Upah Teknisi</label>
+                  <select
+                    value={wagePolicyMethod}
+                    onChange={(e) =>
+                      setSettingsDraft((prev) => ({ ...prev, wagePolicyMethod: e.target.value as WagePolicyMethod }))
+                    }
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  >
+                    {(Object.keys(WAGE_POLICY_METHOD_LABELS) as WagePolicyMethod[]).map((wm) => (
+                      <option key={wm} value={wm}>
+                        {WAGE_POLICY_METHOD_LABELS[wm]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={slaIncludeHoldTime}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, slaIncludeHoldTime: e.target.checked }))}
+                />
+                <span>Hitung waktu Hold ke durasi SLA (jika tidak dicentang, waktu Hold dikecualikan dari SLA)</span>
+              </label>
               <div className="flex justify-end pt-1">
                 <button
                   type="submit"
@@ -375,6 +446,20 @@ export const AuditAndProfileScreen: React.FC = () => {
           </ReShoesCard>
         </div>
       )}
+
+      {/* About App Card */}
+      <ReShoesCard className="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div>
+          <div className="text-sm font-extrabold">Tentang Aplikasi — ReShoes Banjarbaru</div>
+          <p className="text-[var(--text-secondary)]">
+            Sistem Manajemen Produksi, Antrean FIFO, Quality Control, HPP Persediaan, Mitra B2B, &amp; Keuangan Eksekutif.
+          </p>
+        </div>
+        <div className="text-right">
+          <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.0.0</div>
+          <div className="text-[11px] text-[var(--text-muted)]">Created by Rio Pratama</div>
+        </div>
+      </ReShoesCard>
 
       {isStandaloneApp && (
         <ReShoesCard className="space-y-3 text-xs">

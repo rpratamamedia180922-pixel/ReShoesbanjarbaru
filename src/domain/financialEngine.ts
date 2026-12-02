@@ -3,6 +3,7 @@ import {
   FINANCIAL_CATEGORY_LABELS,
   FinancialCategory,
   FinancialPeriodFilter,
+  InventoryItem,
   MonthlyOrderBatchResetPlan,
   MonthlyOrderBucket,
   OPEX_CATEGORIES,
@@ -10,6 +11,7 @@ import {
   Order,
   OtherFinancialEntry,
   OwnerFinancialTarget,
+  PaymentTransaction,
   Payroll,
   PayrollPayment,
   QcInspection,
@@ -46,8 +48,16 @@ export interface CategoryBreakdownRow {
   count: number;
 }
 
+export interface ArAgingBucket {
+  label: string;
+  amountRp: number;
+  count: number;
+}
+
 export interface ProfitLossMetrics {
   recognizedRevenueRp: number;
+  retailRevenueRp: number;
+  partnerRevenueRp: number;
   revenueByCategory: CategoryBreakdownRow[];
   grossServiceRevenueRp: number;
   expressFeeRevenueRp: number;
@@ -55,9 +65,12 @@ export interface ProfitLossMetrics {
   discountDeductionRp: number;
   directMaterialCostRp: number;
   approvedTechnicianWagesRp: number;
+  otherDirectCostRp: number;
   totalDirectCostsRp: number;
   contributionProfitRp: number;
   contributionMarginPct: number | null;
+  grossProfitRp: number;
+  grossMarginPct: number | null;
   totalOpexRp: number;
   draftOpexRp: number;
   rejectedOpexRp: number;
@@ -71,13 +84,17 @@ export interface ProfitLossMetrics {
   taxExpenseRp: number;
   netProfitRp: number;
   netProfitMarginPct: number | null;
+  inventoryAssetValueRp: number;
   newOrdersCount: number;
   newPairsCount: number;
   completedPairsCount: number;
   completedOrdersCount: number;
   unearnedDpRp: number;
   posReceivablesRp: number;
+  retailReceivablesRp: number;
+  partnerReceivablesRp: number;
   posCashCollectedRp: number;
+  arAgingBuckets: ArAgingBucket[];
   avgRevenuePerOrderRp: number | null;
   avgRevenuePerPairRp: number | null;
   materialCostPerPairRp: number | null;
@@ -363,7 +380,8 @@ export function computeProfitLossForRange(
   otherEntries: OtherFinancialEntry[],
   qcInspections: QcInspection[],
   startMillis: number,
-  endMillis: number
+  endMillis: number,
+  inventoryItems: InventoryItem[] = []
 ): ProfitLossMetrics {
   const dOrders = distinctById(orders);
   const dShoes = distinctById(shoes);
@@ -394,9 +412,20 @@ export function computeProfitLossForRange(
     catCounts.set(cat, (catCounts.get(cat) ?? 0) + 1);
   });
 
+  const orderById = new Map(dOrders.map((o) => [o.id, o]));
+  let retailRevenueRp = 0;
+  let partnerRevenueRp = 0;
+  recognizedShoes.forEach((s) => {
+    const ord = orderById.get(s.orderId);
+    const entity = s.entityType ?? ord?.entityType ?? 'CUSTOMER';
+    if (entity === 'PARTNER') partnerRevenueRp += Math.max(0, s.posPriceRp);
+    else retailRevenueRp += Math.max(0, s.posPriceRp);
+  });
+
   let expressTotal = 0;
   let deliveryTotal = 0;
   let discountTotal = 0;
+  let orderOtherDirect = 0;
   recognizedOrders.forEach((o) => {
     if (o.expressFeeRp > 0) {
       expressTotal += o.expressFeeRp;
@@ -408,7 +437,12 @@ export function computeProfitLossForRange(
       catTotals.set('PICKUP_DELIVERY_FEES', (catTotals.get('PICKUP_DELIVERY_FEES') ?? 0) + o.deliveryFeeRp);
       catCounts.set('PICKUP_DELIVERY_FEES', (catCounts.get('PICKUP_DELIVERY_FEES') ?? 0) + 1);
     }
+    const netAdd = o.expressFeeRp + o.deliveryFeeRp - Math.max(0, o.discountRp);
+    if ((o.entityType ?? 'CUSTOMER') === 'PARTNER') partnerRevenueRp = Math.max(0, partnerRevenueRp + netAdd);
+    else retailRevenueRp = Math.max(0, retailRevenueRp + netAdd);
+
     discountTotal += Math.max(0, o.discountRp);
+    orderOtherDirect += Math.max(0, o.otherDirectCostRp ?? 0);
   });
 
   const grossServiceRevenueRp = recognizedShoes.reduce((acc, s) => acc + Math.max(0, s.posPriceRp), 0);
@@ -427,13 +461,17 @@ export function computeProfitLossForRange(
   });
 
   const directMaterialCostRp = recognizedShoes.reduce((acc, s) => acc + Math.max(0, s.directMaterialCostRp), 0);
+  const shoeOtherDirect = recognizedShoes.reduce((acc, s) => acc + Math.max(0, s.otherDirectCostRp ?? 0), 0);
+  const otherDirectCostRp = shoeOtherDirect + orderOtherDirect;
   const approvedTechnicianWagesRp = dEarnings
     .filter((e) => e.earnedAtMillis >= startMillis && e.earnedAtMillis <= endMillis)
     .reduce((acc, e) => acc + Math.max(0, e.amountRp), 0);
 
-  const totalDirectCostsRp = directMaterialCostRp + approvedTechnicianWagesRp;
+  const totalDirectCostsRp = directMaterialCostRp + approvedTechnicianWagesRp + otherDirectCostRp;
   const contributionProfitRp = recognizedRevenueRp - totalDirectCostsRp;
   const contributionMarginPct = safePercent(contributionProfitRp, recognizedRevenueRp);
+  const grossProfitRp = contributionProfitRp;
+  const grossMarginPct = contributionMarginPct;
 
   const periodOpexAll = dOpex.filter((op) => op.expenseDateMillis >= startMillis && op.expenseDateMillis <= endMillis);
   const approvedOpex = periodOpexAll.filter((op) => op.status === 'APPROVED');
@@ -467,12 +505,39 @@ export function computeProfitLossForRange(
   const netProfitRp = profitBeforeTaxRp - taxExpenseRp;
   const netProfitMarginPct = safePercent(netProfitRp, recognizedRevenueRp);
 
+  const inventoryAssetValueRp = inventoryItems
+    .filter((i) => i.active)
+    .reduce((sum, i) => sum + Math.max(0, i.currentStock) * Math.max(0, i.unitCostRp), 0);
+
   const unearnedDpRp = dOrders
-    .filter((o) => o.recognizedAtMillis == null && o.amountPaidRp > 0)
+    .filter((o) => o.recognizedAtMillis == null && o.amountPaidRp > 0 && o.paymentStatus !== 'CANCELLED' && o.paymentStatus !== 'REFUNDED')
     .reduce((a, o) => a + o.amountPaidRp, 0);
-  const posReceivablesRp = dOrders
-    .filter((o) => !o.archived)
+
+  const activeReceivableOrders = dOrders.filter(
+    (o) => !o.archived && o.paymentStatus !== 'CANCELLED' && o.paymentStatus !== 'REFUNDED' && o.totalBillRp - o.amountPaidRp > 0
+  );
+  const posReceivablesRp = activeReceivableOrders.reduce((a, o) => a + Math.max(0, o.totalBillRp - o.amountPaidRp), 0);
+  const retailReceivablesRp = activeReceivableOrders
+    .filter((o) => (o.entityType ?? 'CUSTOMER') === 'CUSTOMER')
     .reduce((a, o) => a + Math.max(0, o.totalBillRp - o.amountPaidRp), 0);
+  const partnerReceivablesRp = activeReceivableOrders
+    .filter((o) => o.entityType === 'PARTNER')
+    .reduce((a, o) => a + Math.max(0, o.totalBillRp - o.amountPaidRp), 0);
+
+  const refNow = Math.min(Date.now(), endMillis);
+  const arBuckets = [
+    { label: '0-7 Hari', minDays: 0, maxDays: 7, amountRp: 0, count: 0 },
+    { label: '8-30 Hari', minDays: 8, maxDays: 30, amountRp: 0, count: 0 },
+    { label: '>30 Hari', minDays: 31, maxDays: Infinity, amountRp: 0, count: 0 },
+  ];
+  activeReceivableOrders.forEach((o) => {
+    const ageDays = Math.max(0, Math.floor((refNow - o.createdAt) / 86_400_000));
+    const rem = Math.max(0, o.totalBillRp - o.amountPaidRp);
+    const bucket = arBuckets.find((b) => ageDays >= b.minDays && ageDays <= b.maxDays) ?? arBuckets[2];
+    bucket.amountRp += rem;
+    bucket.count += 1;
+  });
+
   const posCashCollectedRp = ordersCreatedInRange.reduce((a, o) => a + o.amountPaidRp, 0);
 
   const periodQc = qcInspections.filter((q) => q.createdAt >= startMillis && q.createdAt <= endMillis);
@@ -486,6 +551,8 @@ export function computeProfitLossForRange(
 
   return {
     recognizedRevenueRp,
+    retailRevenueRp,
+    partnerRevenueRp,
     revenueByCategory,
     grossServiceRevenueRp,
     expressFeeRevenueRp: expressTotal,
@@ -493,9 +560,12 @@ export function computeProfitLossForRange(
     discountDeductionRp: discountTotal,
     directMaterialCostRp,
     approvedTechnicianWagesRp,
+    otherDirectCostRp,
     totalDirectCostsRp,
     contributionProfitRp,
     contributionMarginPct,
+    grossProfitRp,
+    grossMarginPct,
     totalOpexRp,
     draftOpexRp,
     rejectedOpexRp,
@@ -509,13 +579,17 @@ export function computeProfitLossForRange(
     taxExpenseRp,
     netProfitRp,
     netProfitMarginPct,
+    inventoryAssetValueRp,
     newOrdersCount: ordersCreatedInRange.length,
     newPairsCount: shoesCreatedInRange.length,
     completedPairsCount,
     completedOrdersCount,
     unearnedDpRp,
     posReceivablesRp,
+    retailReceivablesRp,
+    partnerReceivablesRp,
     posCashCollectedRp,
+    arAgingBuckets: arBuckets.map(({ label, amountRp, count }) => ({ label, amountRp, count })),
     avgRevenuePerOrderRp: completedOrdersCount > 0 ? Math.round(recognizedRevenueRp / completedOrdersCount) : null,
     avgRevenuePerPairRp: completedPairsCount > 0 ? Math.round(recognizedRevenueRp / completedPairsCount) : null,
     materialCostPerPairRp: completedPairsCount > 0 ? Math.round(directMaterialCostRp / completedPairsCount) : null,
@@ -956,6 +1030,7 @@ export function computeFullAnalytics(params: {
   operatingExpenses: OperatingExpense[];
   otherEntries: OtherFinancialEntry[];
   qcInspections: QcInspection[];
+  inventoryItems?: InventoryItem[];
   target: OwnerFinancialTarget;
   filter: FinancialPeriodFilter;
   customStartMillis?: number | null;
@@ -972,7 +1047,8 @@ export function computeFullAnalytics(params: {
     params.otherEntries,
     params.qcInspections,
     window.startMillis,
-    window.endMillis
+    window.endMillis,
+    params.inventoryItems ?? []
   );
   const previous = computeProfitLossForRange(
     params.orders,
@@ -982,7 +1058,8 @@ export function computeFullAnalytics(params: {
     params.otherEntries,
     params.qcInspections,
     window.prevStartMillis,
-    window.prevEndMillis
+    window.prevEndMillis,
+    params.inventoryItems ?? []
   );
   const dailyReport = computeDailyOperationReport(params.orders, params.shoes, params.earnings, window, nowMillis);
   const serviceProfitability = computeServiceProfitability(
@@ -1193,3 +1270,154 @@ export function buildBatchResetPlan(params: {
     blockerReason,
   };
 }
+
+export interface ChartDataPoint {
+  label: string;
+  value: number;
+  secondaryValue?: number;
+  tertiaryValue?: number;
+  color?: string;
+}
+
+export interface FinancialChartsBundle {
+  revenueTrend: ChartDataPoint[];
+  revenueByService: ChartDataPoint[];
+  retailVsPartner: ChartDataPoint[];
+  hppComposition: ChartDataPoint[];
+  materialVsLabor: ChartDataPoint[];
+  grossProfitTrend: ChartDataPoint[];
+  netProfitTrend: ChartDataPoint[];
+  opexBreakdown: ChartDataPoint[];
+  cashInVsOut: ChartDataPoint[];
+  arAging: ChartDataPoint[];
+}
+
+export function buildFinancialCharts(params: {
+  analytics: OwnerFinancialAnalytics;
+  operatingExpenses: OperatingExpense[];
+  otherEntries: OtherFinancialEntry[];
+  paymentTransactions: PaymentTransaction[];
+  payrollPayments: PayrollPayment[];
+}): FinancialChartsBundle {
+  const { analytics, operatingExpenses, otherEntries, paymentTransactions, payrollPayments } = params;
+  const { startMillis, endMillis } = analytics.window;
+  const chronoDaily = [...analytics.dailyReport.rows].reverse();
+
+  // Map OPEX + Other per day for netProfitTrend and cashInVsOut
+  const opexByDay = new Map<string, number>();
+  operatingExpenses
+    .filter((o) => o.status === 'APPROVED' && o.expenseDateMillis >= startMillis && o.expenseDateMillis <= endMillis)
+    .forEach((o) => {
+      const k = dayKey(o.expenseDateMillis);
+      opexByDay.set(k, (opexByDay.get(k) ?? 0) + o.amountRp);
+    });
+
+  const taxByDay = new Map<string, number>();
+  const otherNetByDay = new Map<string, number>();
+  otherEntries
+    .filter((e) => e.entryDateMillis >= startMillis && e.entryDateMillis <= endMillis)
+    .forEach((e) => {
+      const k = dayKey(e.entryDateMillis);
+      if (e.entryType === 'OTHER_INCOME') otherNetByDay.set(k, (otherNetByDay.get(k) ?? 0) + e.amountRp);
+      else if (e.entryType === 'OTHER_EXPENSE') otherNetByDay.set(k, (otherNetByDay.get(k) ?? 0) - e.amountRp);
+      else if (e.entryType === 'TAX_EXPENSE') taxByDay.set(k, (taxByDay.get(k) ?? 0) + e.amountRp);
+    });
+
+  const cashInByDay = new Map<string, number>();
+  paymentTransactions
+    .filter((t) => t.paymentDateMillis >= startMillis && t.paymentDateMillis <= endMillis)
+    .forEach((t) => {
+      const k = dayKey(t.paymentDateMillis);
+      cashInByDay.set(k, (cashInByDay.get(k) ?? 0) + t.amountRp);
+    });
+
+  const payrollPaidByDay = new Map<string, number>();
+  payrollPayments
+    .filter((p) => p.createdAt >= startMillis && p.createdAt <= endMillis)
+    .forEach((p) => {
+      const k = dayKey(p.createdAt);
+      payrollPaidByDay.set(k, (payrollPaidByDay.get(k) ?? 0) + p.amountRp);
+    });
+
+  const revenueTrend: ChartDataPoint[] = chronoDaily.map((r) => ({
+    label: r.dateLabel,
+    value: r.recognizedRevenueRp,
+  }));
+
+  const revenueByService: ChartDataPoint[] = analytics.serviceProfitability
+    .slice(0, 8)
+    .map((s) => ({
+      label: s.serviceName,
+      value: s.revenueRp,
+      secondaryValue: s.contributionProfitRp,
+    }));
+
+  const retailVsPartner: ChartDataPoint[] = [
+    { label: 'Customer Retail', value: analytics.current.retailRevenueRp, color: '#FACC15' },
+    { label: 'Mitra B2B', value: analytics.current.partnerRevenueRp, color: '#38BDF8' },
+  ];
+
+  const hppComposition: ChartDataPoint[] = [
+    { label: 'Material Langsung', value: analytics.current.directMaterialCostRp, color: '#38BDF8' },
+    { label: 'Upah Teknisi', value: analytics.current.approvedTechnicianWagesRp, color: '#FACC15' },
+    { label: 'Direct Lainnya', value: analytics.current.otherDirectCostRp, color: '#A78BFA' },
+  ];
+
+  const materialVsLabor: ChartDataPoint[] = chronoDaily.map((r) => ({
+    label: r.dateLabel,
+    value: r.directMaterialCostRp,
+    secondaryValue: r.approvedWagesRp,
+  }));
+
+  const grossProfitTrend: ChartDataPoint[] = chronoDaily.map((r) => ({
+    label: r.dateLabel,
+    value: r.dailyContributionRp,
+  }));
+
+  const netProfitTrend: ChartDataPoint[] = chronoDaily.map((r) => {
+    const k = dayKey(r.dateMillis);
+    const opex = opexByDay.get(k) ?? 0;
+    const oth = otherNetByDay.get(k) ?? 0;
+    const tax = taxByDay.get(k) ?? 0;
+    return {
+      label: r.dateLabel,
+      value: r.dailyContributionRp - opex + oth - tax,
+    };
+  });
+
+  const opexBreakdown: ChartDataPoint[] = analytics.current.opexByCategory
+    .filter((o) => o.amountRp > 0)
+    .map((o) => ({ label: o.label, value: o.amountRp }));
+
+  const cashInVsOut: ChartDataPoint[] = chronoDaily.map((r) => {
+    const k = dayKey(r.dateMillis);
+    const inflow = cashInByDay.get(k) ?? 0;
+    const outflow = (opexByDay.get(k) ?? 0) + (payrollPaidByDay.get(k) ?? 0);
+    return {
+      label: r.dateLabel,
+      value: inflow,
+      secondaryValue: outflow,
+    };
+  });
+
+  const arAging: ChartDataPoint[] = analytics.current.arAgingBuckets.map((b, idx) => ({
+    label: b.label,
+    value: b.amountRp,
+    secondaryValue: b.count,
+    color: idx === 0 ? '#22C55E' : idx === 1 ? '#FACC15' : '#EF4444',
+  }));
+
+  return {
+    revenueTrend,
+    revenueByService,
+    retailVsPartner,
+    hppComposition,
+    materialVsLabor,
+    grossProfitTrend,
+    netProfitTrend,
+    opexBreakdown,
+    cashInVsOut,
+    arAging,
+  };
+}
+

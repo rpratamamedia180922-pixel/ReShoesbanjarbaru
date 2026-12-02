@@ -3,11 +3,13 @@ import { AppShell } from './components/AppShell';
 import { ArchiveScreen } from './screens/ArchiveScreen';
 import { AuditAndProfileScreen } from './screens/AuditAndProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
+import { CustomersScreen } from './screens/CustomersScreen';
 import { DashboardScreen } from './screens/DashboardScreen';
 import { FinanceScreen } from './screens/FinanceScreen';
 import { InventoryScreen } from './screens/InventoryScreen';
 import { OrdersScreen } from './screens/OrdersScreen';
 import { OwnerFinancialCenterScreen } from './screens/owner/OwnerFinancialCenterScreen';
+import { PartnersScreen } from './screens/PartnersScreen';
 import { PayrollSummaryScreen } from './screens/PayrollSummaryScreen';
 import { PosPrinterWhatsAppScreen } from './screens/PosPrinterWhatsAppScreen';
 import { ProductionControlCenterScreen } from './screens/ProductionControlCenterScreen';
@@ -47,6 +49,10 @@ const ReShoesRouter: React.FC = () => {
         return <PayrollSummaryScreen />;
       case 'orders':
         return <OrdersScreen />;
+      case 'customers':
+        return <CustomersScreen />;
+      case 'partners':
+        return <PartnersScreen />;
       case 'services':
         return <ServicesAndCatalogScreen />;
       case 'inventory':

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertOctagon,
   ArrowUpDown,
+  Bell,
   CheckCircle2,
   Clock,
   Filter,
@@ -20,15 +21,19 @@ import {
 import {
   EmptyStateCard,
   KpiMetricCard,
+  LiveDeadlineBadge,
   ModalDialog,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
+  TransitionFlagDot,
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
+  REWORK_DEFECT_LABELS,
+  ReworkDefectCategory,
   SERVICE_CODE_LABELS,
   SHOE_QUEUE_STATUS_LABELS,
   ServiceCode,
@@ -37,7 +42,7 @@ import {
   Technician,
   WorkAssignment,
 } from '../types/models';
-import { formatDateInput, formatDateTime, formatRupiah } from '../utils/formatters';
+import { formatDateInput, formatDateTime, formatDateTimeInput, formatRupiah, parseDateTimeInput } from '../utils/formatters';
 
 type ControlTab = 'BUFFING' | 'BONDING' | 'ASSEMBLING' | 'QC' | 'ALL_ORDERS';
 type SubSection = 'QUEUE' | 'TECHNICIANS' | 'AUDIT';
@@ -45,10 +50,15 @@ type SubSection = 'QUEUE' | 'TECHNICIANS' | 'AUDIT';
 export const ProductionControlCenterScreen: React.FC = () => {
   const {
     state,
+    activeMember,
     isManager,
+    isOwner,
+    isAdmin,
     scanOverdueAlerts,
     supervisorOverrideQueue,
     supervisorHoldRelease,
+    reviewHoldRequest,
+    updateShoeDeadline,
     reassignAssignment,
     processQcInspection,
     setHighlightedShoeId,
@@ -80,6 +90,14 @@ export const ProductionControlCenterScreen: React.FC = () => {
   const [qcTargetStageId, setQcTargetStageId] = useState<string>('');
   const [qcNotes, setQcNotes] = useState<string>('');
   const [qcRejectReason, setQcRejectReason] = useState<string>('');
+  const [qcDefectCat, setQcDefectCat] = useState<ReworkDefectCategory>('WORKMANSHIP');
+  const [qcExtraMaterialRp, setQcExtraMaterialRp] = useState(0);
+  const [qcExtraLaborRp, setQcExtraLaborRp] = useState(0);
+
+  const [deadlineTarget, setDeadlineTarget] = useState<Shoe | null>(null);
+  const [deadlineInputVal, setDeadlineInputVal] = useState('');
+  const [deadlineReason, setDeadlineReason] = useState('');
+  const [holdReviewNote, setHoldReviewNote] = useState<Record<string, string>>({});
 
   const [techHistoryTarget, setTechHistoryTarget] = useState<Technician | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -220,6 +238,19 @@ export const ProductionControlCenterScreen: React.FC = () => {
     });
   }, [state.technicians, state.assignments, state.earnings, nowTick]);
 
+  const pendingHoldRequests = useMemo(
+    () => state.holdRequests.filter((hr) => hr.status === 'PENDING'),
+    [state.holdRequests]
+  );
+
+  const stageBubbles = useMemo(() => {
+    const map = new Map<string, number>();
+    activeAssignments
+      .filter((a) => a.status === 'READY' || a.status === 'WAITING')
+      .forEach((a) => map.set(a.stageName, (map.get(a.stageName) ?? 0) + 1));
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [activeAssignments]);
+
   if (!isManager) {
     return (
       <EmptyStateCard
@@ -278,11 +309,16 @@ export const ProductionControlCenterScreen: React.FC = () => {
         notes: qcNotes,
         rejectionReason: approved ? undefined : qcRejectReason || 'Perlu perbaikan kualitas.',
         targetStageId: approved ? undefined : qcTargetStageId || qcTarget.id,
+        defectCategory: approved ? undefined : qcDefectCat,
+        additionalMaterialCostRp: approved ? 0 : qcExtraMaterialRp,
+        additionalLaborCostRp: approved ? 0 : qcExtraLaborRp,
       });
       if (res.ok) {
         setQcTarget(null);
         setQcNotes('');
         setQcRejectReason('');
+        setQcExtraMaterialRp(0);
+        setQcExtraLaborRp(0);
       }
     } finally {
       setSubmitting(false);
@@ -294,6 +330,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
         .filter((a) => a.shoeId === qcTarget.shoeId && a.stageOrder <= qcTarget.stageOrder)
         .sort((a, b) => a.stageOrder - b.stageOrder)
     : [];
+
+  const canApproveHold = isOwner || isAdmin;
 
   return (
     <div className="space-y-6">
@@ -348,6 +386,122 @@ export const ProductionControlCenterScreen: React.FC = () => {
         <KpiMetricCard title="Rework" value={String(kpi.totalRework)} subtitle="Perlu perbaikan ulang" accent="error" />
         <KpiMetricCard title="Overdue" value={String(kpi.totalOverdue)} subtitle="Melewati estimasi deadline" accent={kpi.totalOverdue > 0 ? 'error' : 'neutral'} />
       </div>
+
+      {/* SLA Hold Policy + Waiting Bubbles */}
+      <ReShoesCard className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <Bell className="h-4 w-4 text-[var(--primary)]" />
+            <span>Bubble Waiting List per Tahap</span>
+          </div>
+          <StatusBadge
+            label={
+              state.settings.slaIncludeHoldTime
+                ? 'Kebijakan SLA: Waktu Hold Tetap Dihitung'
+                : 'Kebijakan SLA: Waktu Hold Dijeda (Excluded)'
+            }
+            tone={state.settings.slaIncludeHoldTime ? 'warning' : 'info'}
+          />
+        </div>
+        {stageBubbles.length === 0 ? (
+          <div className="text-xs text-[var(--text-muted)]">Tidak ada antrean stage yang menunggu saat ini.</div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {stageBubbles.map(([name, cnt]) => (
+              <span
+                key={name}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1 text-xs font-bold"
+              >
+                <span>{name}</span>
+                <span className="font-mono-num rounded bg-[var(--primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-inverted)]">
+                  {cnt}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+      </ReShoesCard>
+
+      {/* Pending Hold Requests Review (Owner / Admin Only) */}
+      {pendingHoldRequests.length > 0 && (
+        <ReShoesCard className="space-y-3 border-[var(--warning)]/50">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--warning)]">
+                Persetujuan Hold Pekerjaan ({pendingHoldRequests.length} Menunggu)
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Hanya Owner atau Admin Workshop yang berwenang menyetujui/menolak Hold (pemohon dilarang self-approve).
+              </p>
+            </div>
+          </div>
+          <div className="space-y-2.5">
+            {pendingHoldRequests.map((hr) => {
+              const isSelfRequest = Boolean(activeMember && hr.requestedByAccountId === activeMember.id);
+              return (
+                <div
+                  key={hr.id}
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-3 text-xs lg:flex-row lg:items-center"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-num font-extrabold">{hr.shoeCode}</span>
+                      <StatusBadge label={`${hr.requestedDurationMinutes} mnt`} tone="info" />
+                      <StatusBadge label={`Pemohon: ${hr.technicianName}`} tone="neutral" />
+                    </div>
+                    <div className="font-semibold text-[var(--text-primary)]">Alasan: {hr.reason}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Diajukan: {formatDateTime(hr.createdAt)}
+                      {isSelfRequest && (
+                        <span className="ml-2 font-bold text-[var(--error)]">
+                          • Tidak dapat menyetujui pengajuan Anda sendiri
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={holdReviewNote[hr.id] ?? ''}
+                      onChange={(e) => setHoldReviewNote((prev) => ({ ...prev, [hr.id]: e.target.value }))}
+                      placeholder="Catatan review..."
+                      className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={!canApproveHold || isSelfRequest}
+                      onClick={() =>
+                        void reviewHoldRequest({
+                          requestId: hr.id,
+                          decision: 'REJECTED',
+                          reviewNotes: holdReviewNote[hr.id],
+                        })
+                      }
+                      className="rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-1.5 text-xs font-bold text-[var(--error)] disabled:opacity-40"
+                    >
+                      Tolak
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canApproveHold || isSelfRequest}
+                      onClick={() =>
+                        void reviewHoldRequest({
+                          requestId: hr.id,
+                          decision: 'APPROVED',
+                          reviewNotes: holdReviewNote[hr.id],
+                        })
+                      }
+                      className="rounded-xl bg-[#167942] px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40"
+                    >
+                      Setujui Hold
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </ReShoesCard>
+      )}
 
       {subSection === 'QUEUE' && (
         <div className="space-y-4">
@@ -478,7 +632,10 @@ export const ProductionControlCenterScreen: React.FC = () => {
                     <ReShoesCard key={shoe.id} className="space-y-3">
                       <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
                         <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {shoe.queueCode && (
+                              <StatusBadge label={shoe.queueCode} tone="gold" />
+                            )}
                             <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-xs font-extrabold text-[var(--text-inverted)]">
                               #{shoe.globalQueueSeq ?? '-'}
                             </span>
@@ -488,10 +645,19 @@ export const ProductionControlCenterScreen: React.FC = () => {
                               label={SHOE_QUEUE_STATUS_LABELS[queueStat]}
                               tone={isHeld ? 'error' : queueStat === 'COMPLETED' ? 'success' : 'info'}
                             />
-                            {isOverdue && <StatusBadge label="OVERDUE" tone="error" />}
+                            <TransitionFlagDot active={Boolean(shoe.stageTransitionFlag)} />
+                            <LiveDeadlineBadge
+                              deadlineMillis={shoe.deadlineMillis}
+                              queueStatus={shoe.queueStatus}
+                              warningHours={state.settings.deadlineWarningHours}
+                              criticalHours={state.settings.deadlineCriticalHours}
+                              isCompleted={shoe.status === 'COMPLETED'}
+                              slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                            />
+                            {isOverdue && <StatusBadge label="SLA EXPIRED" tone="error" />}
                           </div>
                           <div className="text-xs font-semibold">
-                            {shoe.brand} {shoe.model || ''} ({shoe.color || '-'}) · Pelanggan: {shoe.customerName}
+                            {shoe.brand} {shoe.model || ''} ({shoe.color || '-'}) · {shoe.partnerName || shoe.customerName}
                           </div>
                           <div className="text-[11px] text-[var(--text-muted)]">
                             Masuk: {formatDateTime(shoe.createdAt)} · Deadline: {formatDateTime(shoe.deadlineMillis)}
@@ -510,6 +676,21 @@ export const ProductionControlCenterScreen: React.FC = () => {
                           >
                             Buka Card
                           </button>
+
+                          {canApproveHold && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeadlineTarget(shoe);
+                                setDeadlineInputVal(formatDateTimeInput(shoe.deadlineMillis));
+                                setDeadlineReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                            >
+                              <Clock className="h-3.5 w-3.5 text-[var(--warning)]" />
+                              Edit Deadline
+                            </button>
+                          )}
 
                           {focalTask && focalTask.status !== 'APPROVED' && (
                             <button
@@ -1037,6 +1218,42 @@ export const ProductionControlCenterScreen: React.FC = () => {
                 </select>
               </div>
               <div>
+                <label className="mb-1 block text-[11px] font-semibold">Kategori Defect Rework:</label>
+                <select
+                  value={qcDefectCat}
+                  onChange={(e) => setQcDefectCat(e.target.value as ReworkDefectCategory)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs outline-none"
+                >
+                  {(Object.keys(REWORK_DEFECT_LABELS) as ReworkDefectCategory[]).map((cat) => (
+                    <option key={cat} value={cat}>
+                      {REWORK_DEFECT_LABELS[cat]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Tambahan Bahan (Rp)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={qcExtraMaterialRp}
+                    onChange={(e) => setQcExtraMaterialRp(Number(e.target.value) || 0)}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Tambahan Upah (Rp)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={qcExtraLaborRp}
+                    onChange={(e) => setQcExtraLaborRp(Number(e.target.value) || 0)}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
                 <label className="mb-1 block text-[11px] font-semibold">Alasan Rework:</label>
                 <textarea
                   rows={2}
@@ -1107,6 +1324,53 @@ export const ProductionControlCenterScreen: React.FC = () => {
             {state.assignments.filter((a) => a.technicianId === techHistoryTarget.id).length === 0 && (
               <div className="py-6 text-center text-xs text-[var(--text-muted)]">Belum ada histori tugas untuk teknisi ini.</div>
             )}
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* MODAL: Edit Deadline Pasang */}
+      <ModalDialog
+        open={Boolean(deadlineTarget)}
+        onClose={() => setDeadlineTarget(null)}
+        title={`Edit Deadline • ${deadlineTarget?.queueCode || deadlineTarget?.shoeCode || ''}`}
+        subtitle="Perubahan deadline tersimpan di audit produksi & memperbarui countdown live."
+        maxWidthClass="max-w-sm"
+      >
+        {deadlineTarget && (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-bold">Deadline Baru</label>
+              <input
+                type="datetime-local"
+                value={deadlineInputVal}
+                onChange={(e) => setDeadlineInputVal(e.target.value)}
+                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Alasan Perubahan</label>
+              <input
+                type="text"
+                value={deadlineReason}
+                onChange={(e) => setDeadlineReason(e.target.value)}
+                placeholder="Contoh: Tambahan waktu curing lem / request customer"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await updateShoeDeadline({
+                  shoeId: deadlineTarget.id,
+                  deadlineMillis: parseDateTimeInput(deadlineInputVal),
+                  reason: deadlineReason.trim() || 'Penyesuaian deadline supervisor',
+                });
+                if (res.ok) setDeadlineTarget(null);
+              }}
+              className="w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
+            >
+              Simpan Deadline Baru
+            </button>
           </div>
         )}
       </ModalDialog>

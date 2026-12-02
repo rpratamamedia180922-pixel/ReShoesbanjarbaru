@@ -26,6 +26,7 @@ import {
   PrintableDocumentModal,
   ReShoesCard,
   ResponsiveDataView,
+  ResponsiveSvgChart,
   SectionHeader,
   StatusBadge,
   TableColumn,
@@ -35,9 +36,11 @@ import {
   DailyOperationRow,
   PRIORITY_LEVEL_LABELS,
   SERVICE_QUADRANT_META,
+  buildFinancialCharts,
   formatPercentOrNa,
   formatSignedGrowthOrNa,
 } from '../../domain/financialEngine';
+import { computeOperationalIntelligence } from '../../domain/operationalEngine';
 import { useReShoes } from '../../store/ReShoesContext';
 import {
   FINANCIAL_PERIOD_LABELS,
@@ -59,7 +62,7 @@ import {
   parseDateInput,
 } from '../../utils/formatters';
 
-type OwnerTab = 'OVERVIEW' | 'PNL' | 'DAILY' | 'OPEX' | 'PERFORMANCE' | 'AI_ANALYSIS' | 'REPORTS';
+type OwnerTab = 'OVERVIEW' | 'PNL' | 'OPERATIONAL' | 'DAILY' | 'OPEX' | 'PERFORMANCE' | 'AI_ANALYSIS' | 'REPORTS';
 
 export const OwnerFinancialCenterScreen: React.FC = () => {
   const {
@@ -140,6 +143,56 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
         .filter((e) => e.entryDateMillis >= win.startMillis && e.entryDateMillis <= win.endMillis)
         .sort((a, b) => b.entryDateMillis - a.entryDateMillis),
     [state.otherFinancialEntries, win.startMillis, win.endMillis]
+  );
+
+  const chartsBundle = useMemo(
+    () =>
+      buildFinancialCharts({
+        analytics: ownerAnalytics,
+        operatingExpenses: state.operatingExpenses,
+        otherEntries: state.otherFinancialEntries,
+        paymentTransactions: state.paymentTransactions,
+        payrollPayments: state.payrollPayments,
+      }),
+    [
+      ownerAnalytics,
+      state.operatingExpenses,
+      state.otherFinancialEntries,
+      state.paymentTransactions,
+      state.payrollPayments,
+    ]
+  );
+
+  const operationalIntel = useMemo(
+    () =>
+      computeOperationalIntelligence({
+        orders: state.orders,
+        shoes: state.shoes,
+        assignments: state.assignments,
+        technicians: state.technicians,
+        qcInspections: state.qcInspections,
+        earnings: state.earnings,
+        holdRequests: state.holdRequests,
+        reworkRecords: state.reworkRecords,
+        pairInventoryUsage: state.pairInventoryUsage,
+        catalogItems: state.catalogItems,
+        settings: state.settings,
+        window: win,
+      }),
+    [
+      state.orders,
+      state.shoes,
+      state.assignments,
+      state.technicians,
+      state.qcInspections,
+      state.earnings,
+      state.holdRequests,
+      state.reworkRecords,
+      state.pairInventoryUsage,
+      state.catalogItems,
+      state.settings,
+      win,
+    ]
   );
 
   const simulatedMetrics = useMemo(() => {
@@ -295,8 +348,9 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
   ];
 
   const tabItems: Array<{ id: OwnerTab; label: string; icon: React.ReactNode }> = [
-    { id: 'OVERVIEW', label: 'Ringkasan', icon: <BarChart3 className="h-3.5 w-3.5" /> },
+    { id: 'OVERVIEW', label: 'Ringkasan & 10 Grafik', icon: <BarChart3 className="h-3.5 w-3.5" /> },
     { id: 'PNL', label: 'Laba Rugi (P&L)', icon: <DollarSign className="h-3.5 w-3.5" /> },
+    { id: 'OPERATIONAL', label: 'Operational Intelligence', icon: <Activity className="h-3.5 w-3.5" /> },
     { id: 'DAILY', label: 'Operasi Harian', icon: <Calendar className="h-3.5 w-3.5" /> },
     { id: 'OPEX', label: 'OPEX & Biaya', icon: <TrendingUp className="h-3.5 w-3.5" /> },
     { id: 'PERFORMANCE', label: 'Target & Simulator', icon: <Sliders className="h-3.5 w-3.5" /> },
@@ -413,28 +467,129 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
             />
           </div>
 
-          {/* Cash vs Accrual Bridge */}
+          {/* Cash vs Accrual + Retail/Mitra + Aset Stok */}
           <ReShoesCard className="space-y-3">
-            <h3 className="text-sm font-extrabold">Jembatan Kas POS vs Pendapatan Akrual</h3>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <h3 className="text-sm font-extrabold">Jembatan Kas, Piutang AR, Segmen Customer/Mitra & Aset Stok</h3>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
               <div className="rounded-xl bg-[var(--surface-secondary)] p-3">
                 <div className="text-[11px] text-[var(--text-muted)]">Kas Masuk POS Periode</div>
                 <div className="font-mono-num mt-1 text-base font-extrabold">{formatRupiah(cur.posCashCollectedRp)}</div>
               </div>
               <div className="rounded-xl bg-[var(--warning-bg)] p-3">
-                <div className="text-[11px] text-[var(--warning)]">DP Belum Diakui (Order Berjalan)</div>
+                <div className="text-[11px] text-[var(--warning)]">DP Belum Diakui</div>
                 <div className="font-mono-num mt-1 text-base font-extrabold text-[var(--warning)]">
                   {formatRupiah(cur.unearnedDpRp)}
                 </div>
               </div>
               <div className="rounded-xl bg-[var(--error-bg)] p-3">
-                <div className="text-[11px] text-[var(--error)]">Piutang POS Belum Lunas</div>
+                <div className="text-[11px] text-[var(--error)]">Piutang AR (Retail / Mitra)</div>
                 <div className="font-mono-num mt-1 text-base font-extrabold text-[var(--error)]">
                   {formatRupiah(cur.posReceivablesRp)}
                 </div>
+                <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                  Retail {formatRupiah(cur.retailReceivablesRp)} • Mitra {formatRupiah(cur.partnerReceivablesRp)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[var(--info-bg)] p-3">
+                <div className="text-[11px] text-[var(--info)]">Revenue Retail vs Mitra</div>
+                <div className="font-mono-num mt-1 text-xs font-extrabold text-[var(--info)]">
+                  {formatRupiah(cur.retailRevenueRp)} / {formatRupiah(cur.partnerRevenueRp)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[var(--success-bg)] p-3">
+                <div className="text-[11px] text-[var(--success)]">Nilai Aset Persediaan</div>
+                <div className="font-mono-num mt-1 text-base font-extrabold text-[var(--success)]">
+                  {formatRupiah(cur.inventoryAssetValueRp)}
+                </div>
+                <div className="text-[10px] text-[var(--text-muted)]">Tidak masuk HPP sebelum dipakai</div>
               </div>
             </div>
           </ReShoesCard>
+
+          {/* 10 Data-Driven SVG Financial Charts */}
+          <div className="space-y-3">
+            <h3 className="text-sm font-extrabold">Visualisasi Keuangan & Arus Kas (10 Grafik SVG Aktual)</h3>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <ResponsiveSvgChart
+                title="1. Trend Revenue Diakui"
+                subtitle="Pendapatan akrual harian dari sepatu selesai QC"
+                type="line"
+                data={chartsBundle.revenueTrend}
+                primaryLabel="Revenue"
+                primaryColor="#FACC15"
+              />
+              <ResponsiveSvgChart
+                title="2. Revenue per Layanan"
+                subtitle="Kontribusi layanan selesai QC pada periode aktif"
+                type="horizontal_bar"
+                data={chartsBundle.revenueByService}
+                primaryColor="#38BDF8"
+              />
+              <ResponsiveSvgChart
+                title="3. Revenue Customer Retail vs Mitra B2B"
+                subtitle="Proporsi segmen pelanggan ritel & reseller/mitra"
+                type="donut"
+                data={chartsBundle.retailVsPartner}
+              />
+              <ResponsiveSvgChart
+                title="4. Komposisi HPP / Direct Costs"
+                subtitle="Material dikonsumsi, upah teknisi QC, dan direct cost lainnya"
+                type="donut"
+                data={chartsBundle.hppComposition}
+              />
+              <ResponsiveSvgChart
+                title="5. Material vs Upah Teknisi Harian"
+                subtitle="Perbandingan biaya bahan langsung dan upah teknisi QC"
+                type="bar"
+                data={chartsBundle.materialVsLabor}
+                primaryLabel="Material"
+                secondaryLabel="Upah Teknisi"
+                primaryColor="#38BDF8"
+                secondaryColor="#FACC15"
+              />
+              <ResponsiveSvgChart
+                title="6. Trend Gross / Contribution Profit"
+                subtitle="Margin kontribusi harian setelah dikurangi HPP"
+                type="line"
+                data={chartsBundle.grossProfitTrend}
+                primaryLabel="Gross Profit"
+                primaryColor="#22C55E"
+              />
+              <ResponsiveSvgChart
+                title="7. Trend Laba Bersih (Net Profit)"
+                subtitle="Estimasi laba bersih harian setelah OPEX & pajak"
+                type="line"
+                data={chartsBundle.netProfitTrend}
+                primaryLabel="Net Profit"
+                primaryColor="#A78BFA"
+              />
+              <ResponsiveSvgChart
+                title="8. Breakdown OPEX Approved"
+                subtitle="Distribusi biaya operasional per kategori"
+                type="horizontal_bar"
+                data={chartsBundle.opexBreakdown}
+                primaryColor="#F59E0B"
+              />
+              <ResponsiveSvgChart
+                title="9. Cash In vs Cash Out Harian"
+                subtitle="Arus kas pembayaran order masuk vs OPEX & payroll keluar"
+                type="bar"
+                data={chartsBundle.cashInVsOut}
+                primaryLabel="Kas Masuk"
+                secondaryLabel="Kas Keluar"
+                primaryColor="#22C55E"
+                secondaryColor="#EF4444"
+              />
+              <ResponsiveSvgChart
+                title="10. AR Aging (Umur Piutang Order)"
+                subtitle="Distribusi piutang Customer & Mitra belum lunas"
+                type="bar"
+                data={chartsBundle.arAging}
+                primaryLabel="Nominal Piutang"
+                primaryColor="#EF4444"
+              />
+            </div>
+          </div>
 
           {/* Target progress + Highlights */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -529,6 +684,14 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
                 <span>Pendapatan Jasa Kotor (Selesai QC)</span>
                 <span className="font-mono-num font-bold">{formatRupiah(cur.grossServiceRevenueRp)}</span>
               </div>
+              <div className="flex justify-between py-1 text-[11px] text-[var(--text-secondary)]">
+                <span className="pl-3">↳ Segmen Customer Retail</span>
+                <span className="font-mono-num">{formatRupiah(cur.retailRevenueRp)}</span>
+              </div>
+              <div className="flex justify-between py-1 text-[11px] text-[var(--text-secondary)]">
+                <span className="pl-3">↳ Segmen Mitra B2B / Reseller</span>
+                <span className="font-mono-num">{formatRupiah(cur.partnerRevenueRp)}</span>
+              </div>
               <div className="flex justify-between py-1">
                 <span>Biaya Express + Antar-Jemput</span>
                 <span className="font-mono-num font-bold">
@@ -546,16 +709,20 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
 
               <div className="pt-2 font-bold text-[var(--text-muted)]">BIAYA LANGSUNG (COGS / HPP)</div>
               <div className="flex justify-between py-1">
-                <span>Biaya Bahan Langsung (Material & Chemical)</span>
+                <span>Biaya Bahan Langsung (Konsumsi Aktual / Standar)</span>
                 <span className="font-mono-num">-{formatRupiah(cur.directMaterialCostRp)}</span>
               </div>
               <div className="flex justify-between py-1">
                 <span>Upah Teknisi QC Approved</span>
                 <span className="font-mono-num">-{formatRupiah(cur.approvedTechnicianWagesRp)}</span>
               </div>
+              <div className="flex justify-between py-1">
+                <span>Biaya Langsung Lainnya (Rework Ekstra)</span>
+                <span className="font-mono-num">-{formatRupiah(cur.otherDirectCostRp)}</span>
+              </div>
               <div className="flex justify-between border-y border-[var(--border-default)] bg-[var(--info-bg)] px-3 py-2 font-extrabold text-[var(--info)]">
-                <span>Contribution Profit ({formatPercentOrNa(cur.contributionMarginPct)})</span>
-                <span className="font-mono-num">{formatRupiah(cur.contributionProfitRp)}</span>
+                <span>Gross / Contribution Profit ({formatPercentOrNa(cur.grossMarginPct)})</span>
+                <span className="font-mono-num">{formatRupiah(cur.grossProfitRp)}</span>
               </div>
 
               <div className="pt-2 font-bold text-[var(--text-muted)]">PENGELUARAN OPERASIONAL (OPEX APPROVED)</div>
@@ -653,6 +820,165 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
               )}
             </ReShoesCard>
           </div>
+        </div>
+      )}
+
+      {/* TAB 2B: OPERATIONAL INTELLIGENCE */}
+      {activeTab === 'OPERATIONAL' && (
+        <div className="space-y-5">
+          <ReShoesCard className="flex flex-wrap items-center justify-between gap-2 border-[var(--info)]/30 bg-[var(--info-bg)]/40 text-xs">
+            <div className="font-bold text-[var(--info)]">
+              Kebijakan Perhitungan SLA Workshop: {operationalIntel.slaIncludeHoldTime ? 'Waktu Hold DIHITUNG sebagai durasi SLA' : 'Waktu Hold DIKECUALIKAN dari SLA (Clock Paused saat Hold Disetujui)'}
+            </div>
+            <StatusBadge
+              label={operationalIntel.slaIncludeHoldTime ? 'SLA Include Hold' : 'SLA Exclude Hold'}
+              tone={operationalIntel.slaIncludeHoldTime ? 'warning' : 'success'}
+            />
+          </ReShoesCard>
+
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <KpiMetricCard
+              title="Produktivitas Periode"
+              value={`${operationalIntel.productivity.pairsCompleted} / ${operationalIntel.productivity.pairsReceived} psg`}
+              subtitle={`${operationalIntel.productivity.completedStages} tahap selesai • Utilisasi ${formatPercentOrNa(operationalIntel.productivity.avgTeamUtilizationPct)}`}
+              accent="gold"
+            />
+            <KpiMetricCard
+              title="SLA On-Time Rate"
+              value={formatPercentOrNa(operationalIntel.sla.onTimePct)}
+              subtitle={`Lead time rata-rata ${operationalIntel.sla.avgLeadTimeHours ?? '-'} jam • Overdue aktif: ${operationalIntel.sla.activeOverdueCount}`}
+              accent={(operationalIntel.sla.onTimePct ?? 100) >= 85 ? 'success' : 'error'}
+            />
+            <KpiMetricCard
+              title="First Pass Yield & Rework"
+              value={formatPercentOrNa(operationalIntel.quality.firstPassYieldPct)}
+              subtitle={`Rework ${operationalIntel.quality.reworkCount} kasus • Extra cost ${formatRupiah(operationalIntel.quality.extraMaterialCostRp + operationalIntel.quality.extraLaborCostRp)}`}
+              accent={operationalIntel.quality.reworkCount > 0 ? 'warning' : 'success'}
+            />
+            <KpiMetricCard
+              title="Antrean WIP & Bottleneck"
+              value={`${operationalIntel.queue.totalWipShoes} psg`}
+              subtitle={`Siap dikerjakan: ${operationalIntel.queue.totalReadyStages} • Hold: ${operationalIntel.queue.totalHoldShoes}`}
+              accent="info"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ReShoesCard className="space-y-3 text-xs">
+              <h3 className="text-sm font-extrabold">Narasi Operasional 4-Layer</h3>
+              <div className="space-y-2">
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-3">
+                  <div className="text-[11px] font-bold uppercase text-[var(--info)]">1. Descriptive</div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">{operationalIntel.narrative.descriptive}</p>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-3">
+                  <div className="text-[11px] font-bold uppercase text-[var(--warning)]">2. Diagnostic</div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">{operationalIntel.narrative.diagnostic}</p>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-3">
+                  <div className="text-[11px] font-bold uppercase text-[var(--brand-gold)]">3. Predictive</div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">{operationalIntel.narrative.predictive}</p>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-3">
+                  <div className="text-[11px] font-bold uppercase text-[var(--success)]">4. Prescriptive</div>
+                  <ul className="mt-0.5 list-disc space-y-1 pl-4 text-[var(--text-secondary)]">
+                    {operationalIntel.narrative.prescriptive.map((p, idx) => (
+                      <li key={idx}>{p}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            </ReShoesCard>
+
+            <ReShoesCard className="space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold">Analisis Antrean & Bottleneck Tahapan</h3>
+                {operationalIntel.queue.bottleneckStage && (
+                  <StatusBadge
+                    label={`Bottleneck: ${operationalIntel.queue.bottleneckStage.stageName}`}
+                    tone="warning"
+                  />
+                )}
+              </div>
+              {operationalIntel.queue.waitingBuckets.length === 0 ? (
+                <p className="text-[var(--text-muted)]">Belum ada antrean tahap aktif saat ini.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[var(--border-default)] text-left text-[11px] text-[var(--text-muted)]">
+                        <th className="py-2">Tahap</th>
+                        <th className="py-2 text-right">Ready</th>
+                        <th className="py-2 text-right">Proses</th>
+                        <th className="py-2 text-right">QC</th>
+                        <th className="py-2 text-right">Hold</th>
+                        <th className="py-2 text-right">Avg Wait</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--divider-subtle)]">
+                      {operationalIntel.queue.waitingBuckets.map((b) => (
+                        <tr key={b.stageKey}>
+                          <td className="py-2">
+                            <div className="font-bold">{b.stageName}</div>
+                            <div className="text-[10px] text-[var(--text-muted)]">{b.serviceLabel}</div>
+                          </td>
+                          <td className="font-mono-num py-2 text-right font-bold">{b.readyCount}</td>
+                          <td className="font-mono-num py-2 text-right">{b.inProgressCount}</td>
+                          <td className="font-mono-num py-2 text-right">{b.pendingQcCount}</td>
+                          <td className="font-mono-num py-2 text-right">{b.holdCount}</td>
+                          <td className="font-mono-num py-2 text-right">{b.avgWaitHours !== null ? `${b.avgWaitHours}j` : '-'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="border-t border-[var(--divider-subtle)] pt-3">
+                <h4 className="mb-2 font-extrabold">Breakdown Kategori Defect Rework</h4>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {operationalIntel.quality.defectBreakdown.map((d) => (
+                    <div key={d.category} className="flex items-center justify-between rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                      <span className="text-[var(--text-secondary)]">{d.label}</span>
+                      <span className="font-mono-num font-bold">{d.count}x</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </ReShoesCard>
+          </div>
+
+          <ReShoesCard className="space-y-3 text-xs">
+            <h3 className="text-sm font-extrabold">Performa Produktivitas & SLA Teknisi</h3>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-default)] text-left text-[11px] text-[var(--text-muted)]">
+                    <th className="py-2">Teknisi</th>
+                    <th className="py-2">Level</th>
+                    <th className="py-2 text-right">Tahap Selesai</th>
+                    <th className="py-2 text-right">Avg Menit</th>
+                    <th className="py-2 text-right">QC Pass Rate</th>
+                    <th className="py-2 text-right">SLA On-Time</th>
+                    <th className="py-2 text-right">Upah Periode</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--divider-subtle)]">
+                  {operationalIntel.productivity.byTechnician.map((t) => (
+                    <tr key={t.technicianId}>
+                      <td className="py-2 font-bold">{t.technicianName}</td>
+                      <td className="py-2">{t.levelLabel}</td>
+                      <td className="font-mono-num py-2 text-right">{t.completedStages}</td>
+                      <td className="font-mono-num py-2 text-right">{t.avgMinutesPerStage ?? '-'} mnt</td>
+                      <td className="font-mono-num py-2 text-right">{formatPercentOrNa(t.qcPassRatePct)}</td>
+                      <td className="font-mono-num py-2 text-right">{formatPercentOrNa(t.slaRatePct)}</td>
+                      <td className="font-mono-num py-2 text-right font-bold">{formatRupiah(t.earningsRp)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </ReShoesCard>
         </div>
       )}
 
@@ -1394,7 +1720,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
           <div className="space-y-5 text-xs text-slate-900">
             <div className="flex items-start justify-between border-b-2 border-slate-900 pb-3">
               <div>
-                <h1 className="text-lg font-extrabold">{state.settings.shopName}</h1>
+                <h1 className="text-lg font-extrabold">{state.settings.shopName || 'ReShoes Banjarbaru'}</h1>
                 <p className="text-sm font-bold">{OWNER_REPORT_META[printReportType].title}</p>
                 <p className="text-slate-500">Periode: {win.label}</p>
               </div>

@@ -13,6 +13,7 @@ import {
 } from '../components/SharedComponents';
 import { buildMonthlyPayrollSummary, TechnicianMonthlyPayrollSummaryRow } from '../domain/financialEngine';
 import { useReShoes } from '../store/ReShoesContext';
+import { TECHNICIAN_LEVEL_LABELS, WAGE_POLICY_METHOD_LABELS } from '../types/models';
 import { currentPeriodMonth, formatDateTime, formatPeriodMonthLabel, formatRupiah, recentPeriodMonths } from '../utils/formatters';
 
 export const PayrollSummaryScreen: React.FC = () => {
@@ -115,17 +116,20 @@ export const PayrollSummaryScreen: React.FC = () => {
         title="Ringkasan Payroll Teknisi"
         subtitle="Rekapitulasi total upah bersih, pencairan & sisa saldo per teknisi"
         action={
-          <select
-            value={periodMonth}
-            onChange={(e) => setPeriodMonth(e.target.value)}
-            className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-semibold"
-          >
-            {monthOptions.map((m) => (
-              <option key={m} value={m}>
-                {formatPeriodMonthLabel(m)}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge label={WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'STAGE_BASED']} tone="gold" />
+            <select
+              value={periodMonth}
+              onChange={(e) => setPeriodMonth(e.target.value)}
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-semibold"
+            >
+              {monthOptions.map((m) => (
+                <option key={m} value={m}>
+                  {formatPeriodMonthLabel(m)}
+                </option>
+              ))}
+            </select>
+          </div>
         }
       />
 
@@ -189,9 +193,14 @@ export const PayrollSummaryScreen: React.FC = () => {
               <div className="mb-2 font-bold">Rincian Tahap Disetujui ({detailRow.earnings.length})</div>
               <div className="max-h-48 space-y-1.5 overflow-y-auto">
                 {detailRow.earnings.map((e) => (
-                  <div key={e.id} className="flex items-center justify-between rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                  <div key={e.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
                     <div>
-                      <span className="font-mono-num font-bold">{e.shoeCode}</span> • {e.stageName}
+                      <div>
+                        <span className="font-mono-num font-bold">{e.shoeCode}</span> • {e.stageName}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {TECHNICIAN_LEVEL_LABELS[e.technicianLevel ?? 'JUNIOR']} • {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'STAGE_BASED']} • Snapshot {formatRupiah(e.wageRateSnapshotRp ?? e.amountRp)} • {e.approvalStatus ?? 'APPROVED'}
+                      </div>
                     </div>
                     <span className="font-mono-num font-bold">{formatRupiah(e.amountRp)}</span>
                   </div>

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Lock,
+  Package,
   PauseCircle,
   Play,
   QrCode,
@@ -21,17 +22,22 @@ import {
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
+  LiveDeadlineBadge,
   ModalDialog,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
   StatusBadge,
+  TransitionFlagDot,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
   AssignmentStatus,
+  ORDER_ENTITY_TYPE_LABELS,
+  PAIR_INVENTORY_USAGE_LABELS,
   PHOTO_TYPE_LABELS,
+  PairInventoryUsageStatus,
   PhotoType,
   SERVICE_CODE_LABELS,
   SHOE_QUEUE_STATUS_LABELS,
@@ -137,6 +143,9 @@ export const ProductionQueueScreen: React.FC = () => {
     startAssignment,
     uploadWorkPhoto,
     submitToQc,
+    requestHold,
+    addPairInventoryUsage,
+    updatePairInventoryUsageStatus,
     refreshFromServer,
     showToast,
   } = useReShoes();
@@ -151,6 +160,18 @@ export const ProductionQueueScreen: React.FC = () => {
   const [completeModalTask, setCompleteModalTask] = useState<WorkAssignment | null>(null);
   const [completeNotes, setCompleteNotes] = useState('');
   const [completeUploading, setCompleteUploading] = useState(false);
+
+  // Hold request modal (Technician/Supervisor can request; only Owner/Admin approves in Control Center)
+  const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
+  const [holdReason, setHoldReason] = useState('');
+  const [holdMinutes, setHoldMinutes] = useState(120);
+
+  // Pair inventory usage modal
+  const [usageTargetShoe, setUsageTargetShoe] = useState<Shoe | null>(null);
+  const [usageItemId, setUsageItemId] = useState('');
+  const [usageQty, setUsageQty] = useState(1);
+  const [usageStatus, setUsageStatus] = useState<PairInventoryUsageStatus>('CONSUMED');
+  const [usageNotes, setUsageNotes] = useState('');
 
   // Quick photo / QR / lightbox state
   const [qrShoe, setQrShoe] = useState<Shoe | null>(null);
@@ -230,8 +251,10 @@ export const ProductionQueueScreen: React.FC = () => {
       if (!q) return true;
       return (
         shoe.shoeCode.toLowerCase().includes(q) ||
+        (shoe.queueCode ?? '').toLowerCase().includes(q) ||
         shoe.orderNumber.toLowerCase().includes(q) ||
         shoe.customerName.toLowerCase().includes(q) ||
+        (shoe.partnerName ?? '').toLowerCase().includes(q) ||
         shoe.brand.toLowerCase().includes(q) ||
         shoe.serviceName.toLowerCase().includes(q) ||
         tasks.some((t) => t.stageName.toLowerCase().includes(q) || (t.technicianName ?? '').toLowerCase().includes(q))
@@ -320,15 +343,56 @@ export const ProductionQueueScreen: React.FC = () => {
     }
   };
 
+  const handleHoldRequestSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!holdTargetShoe || !holdReason.trim()) {
+      showToast('Alasan hold wajib diisi.', 'warning');
+      return;
+    }
+    const res = await requestHold({
+      shoeId: holdTargetShoe.id,
+      reason: holdReason.trim(),
+      requestedDurationMinutes: Math.max(15, holdMinutes),
+    });
+    if (res.ok) {
+      setHoldTargetShoe(null);
+      setHoldReason('');
+      setHoldMinutes(120);
+    }
+  };
+
+  const handleAddUsageSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!usageTargetShoe || !usageItemId) {
+      showToast('Pilih material persediaan terlebih dahulu.', 'warning');
+      return;
+    }
+    const res = await addPairInventoryUsage({
+      shoeId: usageTargetShoe.id,
+      inventoryItemId: usageItemId,
+      quantityUsed: Math.max(0.1, usageQty),
+      status: usageStatus,
+      notes: usageNotes,
+    });
+    if (res.ok) {
+      setUsageQty(1);
+      setUsageNotes('');
+    }
+  };
+
   const modalPhotos = completeModalTask
     ? state.workPhotos.filter((p) => p.assignmentId === completeModalTask.id)
+    : [];
+
+  const usageTargetRecords = usageTargetShoe
+    ? state.pairInventoryUsage.filter((u) => u.shoeId === usageTargetShoe.id)
     : [];
 
   return (
     <div className="space-y-5">
       <SectionHeader
         title="TECHNICIAN PRODUCTION QUEUE"
-        subtitle="Antrean produksi berbasis FIFO per tahapan layanan (Global Order Queue & Stage Queue terproteksi server)"
+        subtitle="Antrean FIFO berurutan (RSQ-...), tracking Reglue 3 tahap, countdown SLA live, pemakaian bahan, dan pengajuan Hold"
         action={
           <div className="flex flex-wrap items-center gap-2">
             {activeTechnician && (
@@ -391,7 +455,7 @@ export const ProductionQueueScreen: React.FC = () => {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari WO (SH-...), pelanggan, merek, atau tahap..."
+              placeholder="Cari RSQ-..., WO (SH-...), pelanggan/mitra, merek..."
               className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
             />
           </div>
@@ -443,7 +507,8 @@ export const ProductionQueueScreen: React.FC = () => {
 
             const queueStat = shoe.queueStatus ?? 'ACTIVE';
             const isHeld = queueStat === 'HOLD' || queueStat === 'BLOCKED';
-            const isOverdue = shoe.status !== 'COMPLETED' && shoe.deadlineMillis > 0 && nowTick > shoe.deadlineMillis;
+            const pendingHoldReq = state.holdRequests.some((hr) => hr.shoeId === shoe.id && hr.status === 'PENDING');
+            const pairUsages = state.pairInventoryUsage.filter((u) => u.shoeId === shoe.id);
 
             // Determine current focal stage: REWORK > IN_PROGRESS > CLAIMED > PENDING_QC > READY > WAITING > last APPROVED
             const activeTask =
@@ -464,7 +529,6 @@ export const ProductionQueueScreen: React.FC = () => {
             const hasRequiredSkill =
               activeTask && (!activeTechnician || activeTechnician.skills.includes(activeTask.requiredSkill));
 
-            // Find head-of-line blocker on same stageQueueKey if activeTask is WAITING
             const stageBlocker =
               activeTask && activeTask.status === 'WAITING'
                 ? state.assignments.find(
@@ -507,20 +571,30 @@ export const ProductionQueueScreen: React.FC = () => {
                       </div>
                     )}
 
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-xs font-extrabold text-[var(--text-inverted)]">
-                          #{shoe.globalQueueSeq ?? '-'}
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {shoe.queueCode && (
+                          <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-xs font-extrabold text-[var(--text-inverted)]">
+                            {shoe.queueCode}
+                          </span>
+                        )}
+                        <span className="font-mono-num rounded-md border border-[var(--border-default)] bg-[var(--surface-secondary)] px-1.5 py-0.5 text-[11px] font-bold">
+                          FIFO #{shoe.globalQueueSeq ?? '-'}
                         </span>
                         <span className="font-mono-num text-sm font-extrabold text-[var(--text-primary)]">
                           {shoe.shoeCode}
                         </span>
                         <StatusBadge label={shoe.serviceName} tone="purple" />
+                        <StatusBadge
+                          label={shoe.entityType === 'PARTNER' ? `Mitra: ${shoe.partnerName || 'B2B'}` : ORDER_ENTITY_TYPE_LABELS.CUSTOMER}
+                          tone={shoe.entityType === 'PARTNER' ? 'gold' : 'neutral'}
+                        />
+                        <TransitionFlagDot active={Boolean(shoe.stageTransitionFlag)} />
                         {isHeld && (
                           <StatusBadge label={SHOE_QUEUE_STATUS_LABELS[queueStat]} tone="error" />
                         )}
-                        {isOverdue && (
-                          <StatusBadge label="OVERDUE" tone="error" />
+                        {pendingHoldReq && !isHeld && (
+                          <StatusBadge label="Hold Pending" tone="warning" />
                         )}
                         {shoe.status === 'COMPLETED' && (
                           <StatusBadge label="WO SELESAI" tone="success" />
@@ -536,15 +610,29 @@ export const ProductionQueueScreen: React.FC = () => {
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-secondary)]">
                         <span>
-                          Pelanggan: <strong className="text-[var(--text-primary)]">{shoe.customerName}</strong>
+                          {shoe.entityType === 'PARTNER' ? 'Mitra' : 'Pelanggan'}:{' '}
+                          <strong className="text-[var(--text-primary)]">{shoe.partnerName || shoe.customerName}</strong>
                         </span>
                         <span>Telp: {maskPhonePrivacy(order?.customerPhone, isManager)}</span>
                         <span>Order: {shoe.orderNumber}</span>
+                        {pairUsages.length > 0 && (
+                          <span className="text-[var(--info)] font-semibold">
+                            • {pairUsages.length} item bahan tercatat
+                          </span>
+                        )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                        <LiveDeadlineBadge
+                          deadlineMillis={shoe.deadlineMillis}
+                          queueStatus={shoe.queueStatus}
+                          warningHours={state.settings.deadlineWarningHours}
+                          criticalHours={state.settings.deadlineCriticalHours}
+                          isCompleted={shoe.status === 'COMPLETED'}
+                          slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                        />
                         <span>Masuk: {formatDateTime(shoe.createdAt)}</span>
-                        <span>Target Selesai: {formatDateTime(shoe.deadlineMillis)}</span>
+                        <span>Target: {formatDateTime(shoe.deadlineMillis)}</span>
                         <span>
                           Tunggu: <strong className="font-mono-num text-[var(--text-primary)]">{formatWaitDuration(shoe.createdAt, nowTick)}</strong>
                         </span>
@@ -553,7 +641,7 @@ export const ProductionQueueScreen: React.FC = () => {
                   </div>
 
                   {/* Queue Status & Action Block */}
-                  <div className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-3 lg:min-w-[280px]">
+                  <div className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-3 lg:min-w-[295px]">
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
@@ -571,14 +659,44 @@ export const ProductionQueueScreen: React.FC = () => {
                           </div>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setQrShoe(shoe)}
-                        className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        title="Lihat Tag QR"
-                      >
-                        <QrCode className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUsageTargetShoe(shoe);
+                            setUsageItemId(state.inventoryItems.find((i) => i.active)?.id ?? '');
+                            setUsageQty(1);
+                            setUsageStatus('CONSUMED');
+                            setUsageNotes('');
+                          }}
+                          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--primary)]"
+                          title="Catat Pemakaian Bahan per Pasang"
+                        >
+                          <Package className="h-4 w-4" />
+                        </button>
+                        {!isHeld && !pendingHoldReq && shoe.status !== 'COMPLETED' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHoldTargetShoe(shoe);
+                              setHoldReason('');
+                              setHoldMinutes(120);
+                            }}
+                            className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-bg)] p-1.5 text-[var(--warning)] hover:opacity-90"
+                            title="Ajukan Hold Pekerjaan"
+                          >
+                            <PauseCircle className="h-4 w-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setQrShoe(shoe)}
+                          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          title="Lihat Tag QR"
+                        >
+                          <QrCode className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
 
                     {/* Hold/Block Alert */}
@@ -713,10 +831,13 @@ export const ProductionQueueScreen: React.FC = () => {
                   </div>
                 </div>
 
-                {/* D. PROGRESS TRACKER (Color + Explicit Text Label) */}
+                {/* D. PROGRESS TRACKER */}
                 <div className="space-y-2 border-t border-[var(--divider-subtle)] pt-3">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                    Progress Tracker Tahapan
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    <span>Progress Tracker Tahapan</span>
+                    {shoe.serviceCode === 'REGLUE' && (
+                      <span className="text-[var(--info)]">Workflow Reglue: Buffing → Bonding → Assembling</span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {tasks.map((stage, idx) => {
@@ -898,6 +1019,187 @@ export const ProductionQueueScreen: React.FC = () => {
               </button>
             </div>
           </form>
+        )}
+      </ModalDialog>
+
+      {/* Technician Hold Request Modal */}
+      <ModalDialog
+        open={Boolean(holdTargetShoe)}
+        onClose={() => setHoldTargetShoe(null)}
+        title={`Ajukan Hold Pekerjaan • ${holdTargetShoe?.queueCode || holdTargetShoe?.shoeCode || ''}`}
+        subtitle="Pengajuan Hold menunggu persetujuan Owner / Admin di Production Control Center."
+        maxWidthClass="max-w-md"
+      >
+        {holdTargetShoe && (
+          <form onSubmit={(e) => void handleHoldRequestSubmit(e)} className="space-y-3">
+            <div className="rounded-xl bg-[var(--surface-secondary)] p-3 text-xs">
+              <div className="font-bold">
+                {holdTargetShoe.brand} {holdTargetShoe.model} ({holdTargetShoe.shoeCode})
+              </div>
+              <div className="text-[var(--text-secondary)]">
+                Layanan: {holdTargetShoe.serviceName} • Target: {formatDateTime(holdTargetShoe.deadlineMillis)}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Alasan Pengajuan Hold *</label>
+              <textarea
+                rows={3}
+                required
+                value={holdReason}
+                onChange={(e) => setHoldReason(e.target.value)}
+                placeholder="Contoh: Lem masih menunggu curing / bahan kulit sedang dicek..."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Estimasi Durasi Hold (Menit)</label>
+              <input
+                type="number"
+                min={15}
+                max={10080}
+                value={holdMinutes}
+                onChange={(e) => setHoldMinutes(Number(e.target.value) || 60)}
+                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setHoldTargetShoe(null)}
+                className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--warning)] px-4 py-2 text-xs font-bold text-[#0F172A]"
+              >
+                Kirim Pengajuan Hold
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Pair Inventory Usage Modal */}
+      <ModalDialog
+        open={Boolean(usageTargetShoe)}
+        onClose={() => setUsageTargetShoe(null)}
+        title={`Pemakaian Bahan per Pasang • ${usageTargetShoe?.queueCode || usageTargetShoe?.shoeCode || ''}`}
+        subtitle="Stok terpotong sekali saat RESERVED/ISSUED/CONSUMED; dapat dikembalikan jika RETURNED/REVERSED."
+        maxWidthClass="max-w-lg"
+      >
+        {usageTargetShoe && (
+          <div className="space-y-4">
+            <form onSubmit={(e) => void handleAddUsageSubmit(e)} className="space-y-3 rounded-xl bg-[var(--surface-secondary)] p-3.5 text-xs">
+              <div className="font-bold">Catat Pemakaian Bahan Baru</div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-bold">Material Persediaan</label>
+                  <select
+                    value={usageItemId}
+                    onChange={(e) => setUsageItemId(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  >
+                    {state.inventoryItems
+                      .filter((i) => i.active)
+                      .map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name} (Stok: {item.currentStock} {item.unit} • {formatRupiah(item.unitCostRp)})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Jumlah</label>
+                  <input
+                    type="number"
+                    min={0.1}
+                    step="0.1"
+                    value={usageQty}
+                    onChange={(e) => setUsageQty(Number(e.target.value) || 1)}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Status Konsumsi</label>
+                  <select
+                    value={usageStatus}
+                    onChange={(e) => setUsageStatus(e.target.value as PairInventoryUsageStatus)}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  >
+                    <option value="CONSUMED">Langsung Terpakai (HPP)</option>
+                    <option value="ISSUED">Dikeluarkan ke Meja</option>
+                    <option value="RESERVED">Reservasi Stok</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <input
+                    type="text"
+                    value={usageNotes}
+                    onChange={(e) => setUsageNotes(e.target.value)}
+                    placeholder="Catatan pemakaian bahan (opsional)..."
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                >
+                  Simpan Pemakaian Bahan
+                </button>
+              </div>
+            </form>
+
+            <div className="space-y-2">
+              <div className="text-xs font-bold">Riwayat Bahan Pasang Ini ({usageTargetRecords.length})</div>
+              {usageTargetRecords.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-default)] py-4 text-center text-xs text-[var(--text-muted)]">
+                  Belum ada pemakaian bahan khusus untuk pasang ini.
+                </div>
+              ) : (
+                usageTargetRecords.map((u) => (
+                  <div
+                    key={u.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold">{u.inventoryItemName}</div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Qty: {u.quantityUsed} {u.unit} • HPP: {formatRupiah(u.totalCostRp)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge
+                        label={PAIR_INVENTORY_USAGE_LABELS[u.status]}
+                        tone={u.status === 'CONSUMED' ? 'success' : u.status === 'RETURNED' || u.status === 'REVERSED' ? 'neutral' : 'info'}
+                      />
+                      {u.status !== 'CONSUMED' && u.status !== 'RETURNED' && u.status !== 'REVERSED' && (
+                        <button
+                          type="button"
+                          onClick={() => void updatePairInventoryUsageStatus({ usageId: u.id, status: 'CONSUMED' })}
+                          className="rounded-lg border border-[var(--success)]/40 bg-[var(--success-bg)] px-2 py-1 text-[10px] font-bold text-[var(--success)]"
+                        >
+                          Pakai
+                        </button>
+                      )}
+                      {u.status !== 'RETURNED' && u.status !== 'REVERSED' && (
+                        <button
+                          type="button"
+                          onClick={() => void updatePairInventoryUsageStatus({ usageId: u.id, status: 'RETURNED' })}
+                          className="rounded-lg border border-[var(--error)]/40 px-2 py-1 text-[10px] font-bold text-[var(--error)]"
+                        >
+                          Retur Stok
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         )}
       </ModalDialog>
 

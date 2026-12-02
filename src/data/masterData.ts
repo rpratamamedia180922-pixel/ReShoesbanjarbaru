@@ -8,6 +8,7 @@ import {
   ServiceTemplate,
   SystemSettings,
   Technician,
+  TechnicianLevelCode,
   WhatsAppTemplate,
   WorkshopMember,
 } from '../types/models';
@@ -503,7 +504,7 @@ export function createDefaultWhatsAppTemplates(now = Date.now()): WhatsAppTempla
       title: 'Kwitansi / Bukti Order POS',
       body: `Halo {{nama_pelanggan}},
 
-Terima kasih telah melakukan order di ReShoes.
+Terima kasih telah melakukan order di ReShoes Banjarbaru.
 
 Berikut bukti order Anda:
 
@@ -518,7 +519,7 @@ Detail layanan:
 Mohon simpan pesan ini untuk referensi order Anda.
 
 Salam,
-ReShoes
+ReShoes Banjarbaru
 Refresh Your Shoes.`,
       active: true,
       requireAdminApproval: false,
@@ -696,12 +697,12 @@ export function createDefaultPrinterSettings(now = Date.now()): PrinterReceiptSe
     marginMm: 4,
     lineSpacingPx: 4,
     copies: 1,
-    businessName: 'RESHOES',
-    tagline: 'Refresh Your Shoes',
-    addressContact: 'Workshop ReShoes • WA Admin ReShoes',
+    businessName: 'RESHOES BANJARBARU',
+    tagline: 'Refresh Your Shoes • Care & Repair',
+    addressContact: 'Workshop ReShoes Banjarbaru • WA Admin ReShoes Banjarbaru',
     receiptTitle: 'KWITANSI / BUKTI ORDER',
     policyNotes: 'Kondisi awal sepatu telah didokumentasikan. Kerusakan bawaan material di luar tanggung jawab pengerjaan.',
-    closingMessage: 'Terima kasih telah mempercayakan perawatan dan perbaikan sepatu Anda kepada ReShoes. Simpan bukti order ini untuk referensi transaksi.',
+    closingMessage: 'Terima kasih telah mempercayakan perawatan dan perbaikan sepatu Anda kepada ReShoes Banjarbaru. Simpan bukti order ini untuk referensi transaksi.',
     showLogo: true,
     showCustomerPhone: true,
     showCashierName: true,
@@ -710,6 +711,13 @@ export function createDefaultPrinterSettings(now = Date.now()): PrinterReceiptSe
     updatedAt: now,
   };
 }
+
+export const DEFAULT_TECHNICIAN_LEVEL_RATES_RP: Record<TechnicianLevelCode, number> = {
+  JUNIOR: 12_000,
+  INTERMEDIATE: 18_000,
+  SENIOR: 25_000,
+  SPECIALIST: 35_000,
+};
 
 export function createDefaultTechnicians(now = Date.now()): Technician[] {
   return [
@@ -720,6 +728,8 @@ export function createDefaultTechnicians(now = Date.now()): Technician[] {
       phone: '08123456701',
       roleTitle: 'TECHNICIAN',
       skills: ['REGLUE', 'SWAP_SOLE', 'DEEP_CLEAN'],
+      level: 'SENIOR',
+      baseWageRateRp: DEFAULT_TECHNICIAN_LEVEL_RATES_RP.SENIOR,
       active: true,
       maxActiveTasks: 3,
       createdAt: now,
@@ -732,6 +742,8 @@ export function createDefaultTechnicians(now = Date.now()): Technician[] {
       phone: '08123456702',
       roleTitle: 'TECHNICIAN',
       skills: ['DEEP_CLEAN', 'UNYELLOWING'],
+      level: 'INTERMEDIATE',
+      baseWageRateRp: DEFAULT_TECHNICIAN_LEVEL_RATES_RP.INTERMEDIATE,
       active: true,
       maxActiveTasks: 3,
       createdAt: now,
@@ -744,6 +756,8 @@ export function createDefaultTechnicians(now = Date.now()): Technician[] {
       phone: '08123456703',
       roleTitle: 'TECHNICIAN',
       skills: ['REPAINT', 'DEEP_CLEAN', 'UNYELLOWING'],
+      level: 'SENIOR',
+      baseWageRateRp: DEFAULT_TECHNICIAN_LEVEL_RATES_RP.SENIOR,
       active: true,
       maxActiveTasks: 3,
       createdAt: now,
@@ -756,6 +770,8 @@ export function createDefaultTechnicians(now = Date.now()): Technician[] {
       phone: '08123456704',
       roleTitle: 'TECHNICIAN',
       skills: ['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE'],
+      level: 'SPECIALIST',
+      baseWageRateRp: DEFAULT_TECHNICIAN_LEVEL_RATES_RP.SPECIALIST,
       active: true,
       maxActiveTasks: 4,
       createdAt: now,
@@ -863,15 +879,23 @@ export function createDefaultOwnerTarget(now = Date.now()): OwnerFinancialTarget
 export function createDefaultSystemSettings(now = Date.now()): SystemSettings {
   return {
     id: 'settings_default',
-    shopName: 'ReShoes Shoecare',
+    shopName: 'ReShoes Banjarbaru',
     maxActiveTasksPerTech: 3,
     orderSequence: 0,
+    queueSequenceCounter: 0,
     biMonthlyCycleMonths: 2,
     lastArchivePeriod: null,
     nextArchiveSchedule: 'Akhir Periode 2 Bulanan',
     imageStorageProvider: 'GOOGLE_DRIVE',
     driveWebAppUrl: '',
     driveRootFolderId: '',
+    googleSheetId: '',
+    wagePolicyMethod: 'STAGE_BASED',
+    levelRatesRp: { ...DEFAULT_TECHNICIAN_LEVEL_RATES_RP },
+    hybridStageSharePct: 50,
+    deadlineWarningHours: 24,
+    deadlineCriticalHours: 6,
+    slaIncludeHoldTime: false,
     updatedAt: now,
   };
 }

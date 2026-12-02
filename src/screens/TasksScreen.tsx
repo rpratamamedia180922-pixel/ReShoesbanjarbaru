@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   ClipboardList,
   MessageCircle,
+  Package,
+  PauseCircle,
   Play,
   QrCode,
   Send,
@@ -13,15 +15,24 @@ import {
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
+  LiveDeadlineBadge,
   ModalDialog,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
   StatusBadge,
+  TransitionFlagDot,
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
-import { PHOTO_TYPE_LABELS, PhotoType, Shoe, WorkAssignment } from '../types/models';
+import {
+  PAIR_INVENTORY_USAGE_LABELS,
+  PHOTO_TYPE_LABELS,
+  PairInventoryUsageStatus,
+  PhotoType,
+  Shoe,
+  WorkAssignment,
+} from '../types/models';
 import {
   buildStageWhatsAppMessage,
   buildWaMeUrl,
@@ -40,6 +51,9 @@ export const TasksScreen: React.FC = () => {
     uploadWorkPhoto,
     submitToQc,
     reassignAssignment,
+    requestHold,
+    addPairInventoryUsage,
+    updatePairInventoryUsageStatus,
     recordWhatsAppLog,
     showToast,
   } = useReShoes();
@@ -51,6 +65,14 @@ export const TasksScreen: React.FC = () => {
   const [reassignTarget, setReassignTarget] = useState<WorkAssignment | null>(null);
   const [waModalTask, setWaModalTask] = useState<WorkAssignment | null>(null);
   const [waDraftBody, setWaDraftBody] = useState('');
+  const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
+  const [holdReason, setHoldReason] = useState('');
+  const [holdMinutes, setHoldMinutes] = useState(120);
+  const [usageTargetShoe, setUsageTargetShoe] = useState<Shoe | null>(null);
+  const [usageItemId, setUsageItemId] = useState('');
+  const [usageQty, setUsageQty] = useState(1);
+  const [usageStatus, setUsageStatus] = useState<PairInventoryUsageStatus>('CONSUMED');
+  const [usageNotes, setUsageNotes] = useState('');
 
   const myTasks = useMemo(() => {
     return state.assignments.filter((a) => {
@@ -134,10 +156,22 @@ export const TasksScreen: React.FC = () => {
               <ReShoesCard key={asg.id} className="space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {shoe?.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
                       <span className="font-mono-num text-sm font-extrabold">{asg.shoeCode}</span>
                       <StatusBadge label={asg.stageName} tone="purple" />
                       <StatusBadge label={badge.label} tone={badge.tone} />
+                      <TransitionFlagDot active={Boolean(shoe?.stageTransitionFlag)} />
+                      {shoe && (
+                        <LiveDeadlineBadge
+                          deadlineMillis={shoe.deadlineMillis}
+                          queueStatus={shoe.queueStatus}
+                          warningHours={state.settings.deadlineWarningHours}
+                          criticalHours={state.settings.deadlineCriticalHours}
+                          isCompleted={shoe.status === 'COMPLETED'}
+                          slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                        />
+                      )}
                       {asg.reworkCount > 0 && (
                         <StatusBadge label={`Rework #${asg.reworkCount}`} tone="error" />
                       )}
@@ -155,14 +189,44 @@ export const TasksScreen: React.FC = () => {
 
                   <div className="flex flex-wrap items-center gap-2">
                     {shoe && (
-                      <button
-                        type="button"
-                        onClick={() => setQrShoe(shoe)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
-                      >
-                        <QrCode className="h-3.5 w-3.5" />
-                        QR
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUsageTargetShoe(shoe);
+                            setUsageItemId(state.inventoryItems.find((i) => i.active)?.id ?? '');
+                            setUsageQty(1);
+                            setUsageStatus('CONSUMED');
+                            setUsageNotes('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                        >
+                          <Package className="h-3.5 w-3.5 text-[var(--info)]" />
+                          Bahan
+                        </button>
+                        {shoe.queueStatus !== 'HOLD' && shoe.status !== 'COMPLETED' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHoldTargetShoe(shoe);
+                              setHoldReason('');
+                              setHoldMinutes(120);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-bg)] px-2.5 py-1.5 text-xs font-bold text-[var(--warning)]"
+                          >
+                            <PauseCircle className="h-3.5 w-3.5" />
+                            Ajukan Hold
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setQrShoe(shoe)}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          QR
+                        </button>
+                      </>
                     )}
                     {isManager && (
                       <button
@@ -401,6 +465,162 @@ export const TasksScreen: React.FC = () => {
                   Nomor WhatsApp pelanggan belum diisi / tidak valid.
                 </span>
               )}
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Hold Request Modal */}
+      <ModalDialog
+        open={Boolean(holdTargetShoe)}
+        onClose={() => setHoldTargetShoe(null)}
+        title={`Ajukan Hold • ${holdTargetShoe?.queueCode || holdTargetShoe?.shoeCode || ''}`}
+        subtitle="Menunggu persetujuan Owner / Admin workshop."
+        maxWidthClass="max-w-md"
+      >
+        {holdTargetShoe && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!holdReason.trim()) return;
+              const res = await requestHold({
+                shoeId: holdTargetShoe.id,
+                reason: holdReason.trim(),
+                requestedDurationMinutes: Math.max(15, holdMinutes),
+              });
+              if (res.ok) setHoldTargetShoe(null);
+            }}
+            className="space-y-3"
+          >
+            <textarea
+              rows={3}
+              required
+              value={holdReason}
+              onChange={(e) => setHoldReason(e.target.value)}
+              placeholder="Tuliskan alasan permohonan hold..."
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs"
+            />
+            <input
+              type="number"
+              min={15}
+              max={10080}
+              value={holdMinutes}
+              onChange={(e) => setHoldMinutes(Number(e.target.value) || 60)}
+              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHoldTargetShoe(null)}
+                className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--warning)] px-4 py-2 text-xs font-bold text-[#0F172A]"
+              >
+                Kirim Pengajuan Hold
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Pair Inventory Usage Modal */}
+      <ModalDialog
+        open={Boolean(usageTargetShoe)}
+        onClose={() => setUsageTargetShoe(null)}
+        title={`Pemakaian Bahan • ${usageTargetShoe?.queueCode || usageTargetShoe?.shoeCode || ''}`}
+        maxWidthClass="max-w-lg"
+      >
+        {usageTargetShoe && (
+          <div className="space-y-4">
+            <div className="space-y-2 rounded-xl bg-[var(--surface-secondary)] p-3 text-xs">
+              <select
+                value={usageItemId}
+                onChange={(e) => setUsageItemId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+              >
+                {state.inventoryItems
+                  .filter((i) => i.active)
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name} (Stok: {item.currentStock} {item.unit})
+                    </option>
+                  ))}
+              </select>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  min={0.1}
+                  step="0.1"
+                  value={usageQty}
+                  onChange={(e) => setUsageQty(Number(e.target.value) || 1)}
+                  className="font-mono-num rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                />
+                <select
+                  value={usageStatus}
+                  onChange={(e) => setUsageStatus(e.target.value as PairInventoryUsageStatus)}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                >
+                  <option value="CONSUMED">CONSUMED</option>
+                  <option value="ISSUED">ISSUED</option>
+                  <option value="RESERVED">RESERVED</option>
+                </select>
+              </div>
+              <input
+                type="text"
+                value={usageNotes}
+                onChange={(e) => setUsageNotes(e.target.value)}
+                placeholder="Catatan pemakaian..."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!usageItemId) return;
+                  void addPairInventoryUsage({
+                    shoeId: usageTargetShoe.id,
+                    inventoryItemId: usageItemId,
+                    quantityUsed: Math.max(0.1, usageQty),
+                    status: usageStatus,
+                    notes: usageNotes,
+                  });
+                }}
+                className="w-full rounded-xl bg-[var(--primary)] py-2 text-xs font-bold text-[var(--text-inverted)]"
+              >
+                Catat Bahan
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {state.pairInventoryUsage
+                .filter((u) => u.shoeId === usageTargetShoe.id)
+                .map((u) => (
+                  <div
+                    key={u.id}
+                    className="flex items-center justify-between rounded-xl border border-[var(--border-default)] px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold">{u.inventoryItemName}</div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        {u.quantityUsed} {u.unit} • {formatRupiah(u.totalCostRp)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge label={PAIR_INVENTORY_USAGE_LABELS[u.status]} tone="info" />
+                      {u.status !== 'RETURNED' && u.status !== 'REVERSED' && (
+                        <button
+                          type="button"
+                          onClick={() => void updatePairInventoryUsageStatus({ usageId: u.id, status: 'RETURNED' })}
+                          className="rounded-lg border border-[var(--error)]/40 px-2 py-1 text-[10px] font-bold text-[var(--error)]"
+                        >
+                          Retur
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
             </div>
           </div>
         )}

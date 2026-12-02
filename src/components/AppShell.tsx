@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Briefcase,
+  Building2,
   CheckCheck,
   CheckCircle2,
   ClipboardList,
@@ -22,6 +23,7 @@ import {
   Sliders,
   Sun,
   Monitor,
+  UserCheck,
   Users,
   Wallet,
   WifiOff,
@@ -74,12 +76,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     (a) => !a.archived && (a.status === 'CLAIMED' || a.status === 'IN_PROGRESS' || a.status === 'REWORK')
   ).length;
   const reorderCount = state.inventoryItems.filter((i) => i.active && i.currentStock <= i.reorderLevel).length;
+  const pendingHoldCount = state.holdRequests.filter((h) => h.status === 'PENDING').length;
 
   const primaryBottomTabs: NavEntry[] = isManager
     ? [
         { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
         { id: 'production_queue', label: 'Antrean FIFO', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
-        { id: 'production_control_center', label: 'Control', icon: <Sliders className="h-4 w-4" /> },
+        { id: 'production_control_center', label: 'Control', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount },
         { id: 'qc', label: 'QC', icon: <CheckCircle2 className="h-4 w-4" />, badge: pendingQcCount },
         { id: 'finance', label: 'Keuangan', icon: <Wallet className="h-4 w-4" /> },
       ]
@@ -92,10 +95,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       ];
 
   const managementNav: NavEntry[] = [
-    { id: 'production_control_center', label: 'Production Control Center', icon: <Sliders className="h-4 w-4" />, managerOnly: true },
+    { id: 'production_control_center', label: 'Production Control Center', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount, managerOnly: true },
     { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
     { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
     { id: 'orders', label: 'Order & POS', icon: <ShoppingBag className="h-4 w-4" />, managerOnly: true },
+    { id: 'customers', label: 'Database Customer', icon: <UserCheck className="h-4 w-4" />, managerOnly: true },
+    { id: 'partners', label: 'Mitra B2B / Reseller', icon: <Building2 className="h-4 w-4" />, managerOnly: true },
     { id: 'services', label: 'Master Layanan & Katalog', icon: <Layers className="h-4 w-4" />, managerOnly: true },
     { id: 'inventory', label: 'Persediaan Bahan', icon: <Package className="h-4 w-4" />, badge: reorderCount, managerOnly: true },
     { id: 'technicians', label: 'Tim Teknisi', icon: <Users className="h-4 w-4" />, managerOnly: true },
@@ -160,7 +165,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   };
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text-primary)]">
+    <div className="bg-grain-canvas min-h-screen bg-[var(--bg)] text-[var(--text-primary)]">
       {toasts.length > 0 && (
         <div className="no-print fixed right-4 top-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
           {toasts.map((t) => (
@@ -185,16 +190,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
       )}
 
-      <div className="flex min-h-screen">
-        <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)] lg:flex">
+      <div className="relative z-10 flex min-h-screen">
+        <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)]/95 backdrop-blur-md lg:flex">
           <div className="flex items-center gap-3 border-b border-[var(--border-default)] px-4 py-4">
             <img
               src="/images/reshoes-logo.png"
-              alt="ReShoes Logo"
+              alt="ReShoes Banjarbaru Logo"
               className="h-10 w-10 rounded-xl border border-[var(--border-default)] bg-[#101C28] object-cover"
             />
             <div className="min-w-0">
-              <div className="truncate text-sm font-extrabold tracking-tight">ReShoes Atelier</div>
+              <div className="truncate text-sm font-extrabold tracking-tight text-[var(--brand-gold)]">
+                ReShoes Banjarbaru
+              </div>
               <div className="truncate text-[11px] font-medium text-[var(--text-muted)]">
                 {state.settings.shopName}
               </div>
@@ -235,7 +242,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </button>
             </div>
 
-            <div className="flex items-center justify-between gap-1 rounded-xl border border-[var(--border-default)] p-1">
+            <div className="mt-2.5 flex items-center justify-between gap-1 rounded-xl border border-[var(--border-default)] p-1">
               {(
                 [
                   { mode: 'light', icon: <Sun className="h-3.5 w-3.5" />, label: 'Terang' },
@@ -258,6 +265,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </button>
               ))}
             </div>
+            <div className="mt-2 text-center text-[10px] font-medium text-[var(--text-muted)]">
+              Created by Rio Pratama
+            </div>
           </div>
         </aside>
 
@@ -269,11 +279,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 <div className="flex items-center gap-2.5">
                   <img
                     src="/images/reshoes-logo.png"
-                    alt="ReShoes"
+                    alt="ReShoes Banjarbaru"
                     className="h-8 w-8 rounded-lg bg-[#101C28] object-cover"
                   />
                   <div>
-                    <div className="text-sm font-bold">ReShoes Atelier</div>
+                    <div className="text-sm font-bold text-[var(--brand-gold)]">ReShoes Banjarbaru</div>
                     <div className="text-[11px] text-[var(--text-muted)]">
                       {activeMember?.displayName} ({activeMember ? APP_ROLE_LABELS[activeMember.role] : ''})
                     </div>
@@ -292,7 +302,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   <div className="space-y-1">{visibleManagementNav.map(renderNavButton)}</div>
                 </div>
               </div>
-              <div className="border-t border-[var(--border-default)] p-3">
+              <div className="border-t border-[var(--border-default)] p-3 space-y-2">
                 <button
                   type="button"
                   onClick={logout}
@@ -301,13 +311,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   <LogOut className="h-4 w-4" />
                   Ganti Akun / Keluar
                 </button>
+                <div className="text-center text-[10px] text-[var(--text-muted)]">Created by Rio Pratama</div>
               </div>
             </div>
           </div>
         )}
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-[var(--border-default)] bg-[var(--surface-primary)]/95 px-4 py-3 backdrop-blur-sm lg:px-6">
+          <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-[var(--border-default)] bg-[var(--surface-primary)]/90 px-4 py-3 backdrop-blur-md lg:px-6">
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -319,7 +330,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </button>
               <div className="flex items-center gap-2 lg:hidden">
                 <Briefcase className="h-4 w-4 text-[var(--brand-gold)]" />
-                <span className="text-sm font-extrabold">ReShoes</span>
+                <span className="text-sm font-extrabold">ReShoes Banjarbaru</span>
               </div>
               <div className="hidden items-center gap-2 lg:flex">
                 <span className="text-xs font-semibold text-[var(--text-muted)]">Workshop:</span>

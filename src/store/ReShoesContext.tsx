@@ -22,10 +22,13 @@ import {
   AppScreenId,
   ArchiveBatch,
   AuditLog,
+  Customer,
   DryRunResetSummary,
   FinancialAdjustment,
   FinancialPeriodFilter,
   FinancialPeriodSnapshot,
+  GoogleSyncLog,
+  HoldRequest,
   InventoryItem,
   InventoryMovement,
   InventoryMovementType,
@@ -39,6 +42,10 @@ import {
   OrderStatus,
   OtherFinancialEntry,
   OwnerFinancialTarget,
+  PairInventoryUsage,
+  PairInventoryUsageStatus,
+  Partner,
+  PaymentTransaction,
   Payroll,
   PayrollPayment,
   PayrollStatus,
@@ -49,6 +56,8 @@ import {
   ProductionNotification,
   ProductionQueueOverride,
   QcInspection,
+  ReworkDefectCategory,
+  ReworkRecord,
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
@@ -94,6 +103,13 @@ export interface PersistedState {
   catalogItems: MasterServiceItem[];
   inventoryItems: InventoryItem[];
   inventoryMovements: InventoryMovement[];
+  customers: Customer[];
+  partners: Partner[];
+  pairInventoryUsage: PairInventoryUsage[];
+  paymentTransactions: PaymentTransaction[];
+  holdRequests: HoldRequest[];
+  reworkRecords: ReworkRecord[];
+  googleSyncLogs: GoogleSyncLog[];
   orders: Order[];
   shoes: Shoe[];
   assignments: WorkAssignment[];
@@ -177,7 +193,7 @@ function createInitialPersistedState(): PersistedState {
   const now = Date.now();
   return {
     activeMemberId: null,
-    appearanceMode: 'system',
+    appearanceMode: 'dark',
     settings: createDefaultSystemSettings(now),
     members: createDefaultWorkshopMembers(now),
     invites: [],
@@ -186,6 +202,13 @@ function createInitialPersistedState(): PersistedState {
     catalogItems: [...RESHOES_MASTER_CATALOG],
     inventoryItems: [...DEFAULT_INVENTORY_ITEMS],
     inventoryMovements: [],
+    customers: [],
+    partners: [],
+    pairInventoryUsage: [],
+    paymentTransactions: [],
+    holdRequests: [],
+    reworkRecords: [],
+    googleSyncLogs: [],
     orders: [],
     shoes: [],
     assignments: [],
@@ -230,6 +253,13 @@ function loadInitialState(): PersistedState {
       whatsappTemplates: parsed.whatsappTemplates?.length ? parsed.whatsappTemplates : defaults.whatsappTemplates,
       members: parsed.members?.length ? parsed.members : defaults.members,
       technicians: parsed.technicians?.length ? parsed.technicians : defaults.technicians,
+      customers: parsed.customers ?? [],
+      partners: parsed.partners ?? [],
+      pairInventoryUsage: parsed.pairInventoryUsage ?? [],
+      paymentTransactions: parsed.paymentTransactions ?? [],
+      holdRequests: parsed.holdRequests ?? [],
+      reworkRecords: parsed.reworkRecords ?? [],
+      googleSyncLogs: parsed.googleSyncLogs ?? [],
       notifications: parsed.notifications ?? [],
       queueOverrides: parsed.queueOverrides ?? [],
       productionAuditLogs: parsed.productionAuditLogs ?? [],
@@ -299,8 +329,35 @@ interface ReShoesContextValue {
       isPrimary?: boolean;
     }>;
   }) => Promise<{ ok: boolean; order?: Order; shoes?: Shoe[]; error?: string }>;
-  recordOrderPosPayment: (orderId: string, additionalPaidRp: number, method: string) => Promise<void>;
+  recordOrderPosPayment: (orderId: string, additionalPaidRp: number, method: string, notes?: string) => Promise<ActionResult>;
+  reverseOrderPayment: (params: {
+    orderId: string;
+    transactionId: string;
+    reason: string;
+    mode?: 'REFUND' | 'REVERSAL';
+  }) => Promise<ActionResult>;
   updateShoeFinancials: (shoeId: string, posPriceRp: number, directMaterialCostRp: number) => Promise<void>;
+  updateShoeDeadline: (params: { shoeId: string; deadlineMillis: number; reason?: string }) => Promise<ActionResult>;
+  addPairInventoryUsage: (params: {
+    shoeId: string;
+    inventoryItemId: string;
+    quantityUsed: number;
+    unit?: string;
+    status?: PairInventoryUsageStatus;
+    notes?: string;
+  }) => Promise<ActionResult>;
+  updatePairInventoryUsageStatus: (params: {
+    usageId: string;
+    status: PairInventoryUsageStatus;
+    notes?: string;
+  }) => Promise<ActionResult>;
+  upsertCustomer: (customer: Partial<Customer> & { name: string }) => Promise<{ ok: boolean; customer?: Customer; error?: string }>;
+  deleteCustomer: (customerId: string) => Promise<ActionResult>;
+  upsertPartner: (partner: Partial<Partner> & { partnerName: string }) => Promise<{ ok: boolean; partner?: Partner; error?: string }>;
+  deletePartner: (partnerId: string) => Promise<ActionResult>;
+  requestHold: (params: { shoeId: string; reason: string; requestedDurationMinutes: number }) => Promise<ActionResult>;
+  reviewHoldRequest: (params: { requestId: string; decision: 'APPROVED' | 'REJECTED'; reviewNotes?: string }) => Promise<ActionResult>;
+  addGoogleSyncLog: (entry: Omit<GoogleSyncLog, 'id' | 'actorId' | 'actorName' | 'createdAt'>) => Promise<void>;
   addPhotosToOrder: (
     orderId: string,
     photos: Array<{
@@ -331,6 +388,9 @@ interface ReShoesContextValue {
     notes?: string;
     rejectionReason?: string;
     targetStageId?: string;
+    defectCategory?: ReworkDefectCategory;
+    additionalMaterialCostRp?: number;
+    additionalLaborCostRp?: number;
   }) => Promise<ActionResult>;
 
   supervisorOverrideQueue: (params: { assignmentId: string; newQueueNumber: number; reason: string }) => Promise<ActionResult>;
@@ -452,6 +512,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       catalogItems: snapshot.catalogItems ?? prev.catalogItems,
       inventoryItems: snapshot.inventoryItems ?? prev.inventoryItems,
       inventoryMovements: snapshot.inventoryMovements ?? prev.inventoryMovements,
+      customers: snapshot.customers ?? prev.customers,
+      partners: snapshot.partners ?? prev.partners,
+      pairInventoryUsage: snapshot.pairInventoryUsage ?? prev.pairInventoryUsage,
+      paymentTransactions: snapshot.paymentTransactions ?? prev.paymentTransactions,
+      holdRequests: snapshot.holdRequests ?? prev.holdRequests,
+      reworkRecords: snapshot.reworkRecords ?? prev.reworkRecords,
+      googleSyncLogs: snapshot.googleSyncLogs ?? prev.googleSyncLogs,
       orders: snapshot.orders ?? prev.orders,
       shoes: snapshot.shoes ?? prev.shoes,
       assignments: snapshot.assignments ?? prev.assignments,
@@ -1100,18 +1167,35 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiRequest, showToast]
   );
 
-  const recordOrderPosPayment = useCallback(
-    async (orderId: string, additionalPaidRp: number, method: string) => {
-      if (additionalPaidRp <= 0) return;
+  const recordOrderPosPayment = useCallback<ReShoesContextValue['recordOrderPosPayment']>(
+    async (orderId, additionalPaidRp, method, notes) => {
+      if (additionalPaidRp <= 0) return { ok: false, error: 'Nominal pembayaran harus lebih dari Rp0.' };
       const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId) + '/payment', {
         method: 'POST',
-        body: { additionalPaidRp, method },
+        body: { additionalPaidRp, method, notes },
       });
       if (!res.ok) {
         showToast(res.error || 'Gagal mencatat pembayaran POS.', 'error');
-        return;
+        return { ok: false, error: res.error };
       }
       showToast('Pembayaran POS tercatat.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const reverseOrderPayment = useCallback<ReShoesContextValue['reverseOrderPayment']>(
+    async ({ orderId, transactionId, reason, mode }) => {
+      const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId) + '/payment/reverse', {
+        method: 'POST',
+        body: { transactionId, reason, mode },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal melakukan refund/reversal pembayaran.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Reversal/Refund pembayaran dicatat sebagai transaksi pembalik.', 'warning');
+      return { ok: true };
     },
     [apiRequest, showToast]
   );
@@ -1129,6 +1213,161 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showToast('Harga & HPP sepatu diperbarui.', 'success');
     },
     [apiRequest, showToast]
+  );
+
+  const updateShoeDeadline = useCallback<ReShoesContextValue['updateShoeDeadline']>(
+    async ({ shoeId, deadlineMillis, reason }) => {
+      const res = await apiRequest('/api/shoes/' + encodeURIComponent(shoeId) + '/deadline', {
+        method: 'PATCH',
+        body: { deadlineMillis, reason },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui deadline sepatu.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Deadline pasang sepatu diperbarui & diaudit.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const addPairInventoryUsage = useCallback<ReShoesContextValue['addPairInventoryUsage']>(
+    async ({ shoeId, inventoryItemId, quantityUsed, unit, status, notes }) => {
+      const res = await apiRequest('/api/shoes/' + encodeURIComponent(shoeId) + '/inventory', {
+        method: 'POST',
+        body: { inventoryItemId, quantityUsed, unit, status, notes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mencatat pemakaian bahan sepatu.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pemakaian bahan per pasang tercatat & stok persediaan diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const updatePairInventoryUsageStatus = useCallback<ReShoesContextValue['updatePairInventoryUsageStatus']>(
+    async ({ usageId, status, notes }) => {
+      const res = await apiRequest('/api/inventory-usage/' + encodeURIComponent(usageId) + '/status', {
+        method: 'PATCH',
+        body: { status, notes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui status pemakaian bahan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Status pemakaian bahan -> ${status}.`, 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const upsertCustomer = useCallback<ReShoesContextValue['upsertCustomer']>(
+    async (customer) => {
+      const res = await apiRequest<{ customer: Customer }>('/api/customers', {
+        method: 'POST',
+        body: customer,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menyimpan data pelanggan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Pelanggan ${res.data.customer.name} disimpan.`, 'success');
+      return { ok: true, customer: res.data.customer };
+    },
+    [apiRequest, showToast]
+  );
+
+  const deleteCustomer = useCallback<ReShoesContextValue['deleteCustomer']>(
+    async (customerId) => {
+      const res = await apiRequest('/api/customers/' + encodeURIComponent(customerId), {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menghapus pelanggan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Data pelanggan dihapus.', 'info');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const upsertPartner = useCallback<ReShoesContextValue['upsertPartner']>(
+    async (partner) => {
+      const res = await apiRequest<{ partner: Partner }>('/api/partners', {
+        method: 'POST',
+        body: partner,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menyimpan data mitra.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Mitra ${res.data.partner.partnerName} disimpan.`, 'success');
+      return { ok: true, partner: res.data.partner };
+    },
+    [apiRequest, showToast]
+  );
+
+  const deletePartner = useCallback<ReShoesContextValue['deletePartner']>(
+    async (partnerId) => {
+      const res = await apiRequest('/api/partners/' + encodeURIComponent(partnerId), {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menghapus mitra.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Data mitra dihapus.', 'info');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const requestHold = useCallback<ReShoesContextValue['requestHold']>(
+    async ({ shoeId, reason, requestedDurationMinutes }) => {
+      const res = await apiRequest('/api/hold-requests', {
+        method: 'POST',
+        body: { shoeId, reason, requestedDurationMinutes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengajukan permintaan Hold.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Permintaan Hold dikirim untuk ditinjau Owner/Admin.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const reviewHoldRequest = useCallback<ReShoesContextValue['reviewHoldRequest']>(
+    async ({ requestId, decision, reviewNotes }) => {
+      const res = await apiRequest('/api/hold-requests/' + encodeURIComponent(requestId) + '/review', {
+        method: 'POST',
+        body: { decision, reviewNotes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses review Hold.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        decision === 'APPROVED' ? 'Permintaan Hold disetujui & sepatu berstatus ON HOLD.' : 'Permintaan Hold ditolak.',
+        decision === 'APPROVED' ? 'warning' : 'info'
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const addGoogleSyncLog = useCallback<ReShoesContextValue['addGoogleSyncLog']>(
+    async (entry) => {
+      await apiRequest('/api/google-sync/log', {
+        method: 'POST',
+        body: entry,
+      });
+    },
+    [apiRequest]
   );
 
   const addPhotosToOrder = useCallback<ReShoesContextValue['addPhotosToOrder']>(
@@ -1883,6 +2122,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         operatingExpenses: state.operatingExpenses,
         otherEntries: state.otherFinancialEntries,
         qcInspections: state.qcInspections,
+        inventoryItems: state.inventoryItems,
         target: state.ownerTarget,
         filter: ownerPeriodFilter,
         customStartMillis: ownerCustomStartMillis,
@@ -1895,6 +2135,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       state.operatingExpenses,
       state.otherFinancialEntries,
       state.qcInspections,
+      state.inventoryItems,
       state.ownerTarget,
       ownerPeriodFilter,
       ownerCustomStartMillis,
@@ -2145,7 +2386,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     deleteMember,
     createOrderWithShoes,
     recordOrderPosPayment,
+    reverseOrderPayment,
     updateShoeFinancials,
+    updateShoeDeadline,
+    addPairInventoryUsage,
+    updatePairInventoryUsageStatus,
+    upsertCustomer,
+    deleteCustomer,
+    upsertPartner,
+    deletePartner,
+    requestHold,
+    reviewHoldRequest,
+    addGoogleSyncLog,
     addPhotosToOrder,
     deleteOrder,
     updateOrderStatus,

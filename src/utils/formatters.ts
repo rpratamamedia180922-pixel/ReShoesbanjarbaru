@@ -14,10 +14,14 @@ import {
 import {
   MasterServiceItem,
   NewShoeInput,
+  ORDER_ENTITY_TYPE_LABELS,
   ORDER_PAYMENT_STATUS_LABELS,
   Order,
+  Partner,
+  PaymentTransaction,
   PrinterReceiptSettings,
   Shoe,
+  ShoeQueueStatus,
   WhatsAppTemplate,
   WhatsAppTemplateKey,
 } from '../types/models';
@@ -92,6 +96,80 @@ export function parseDateInput(dateStr: string): number {
   const [y, m, d] = dateStr.split('-').map(Number);
   if (!y || !m || !d) return Date.now();
   return new Date(y, m - 1, d, 12, 0, 0, 0).getTime();
+}
+
+export function formatDateTimeInput(millis: number): string {
+  const d = new Date(millis);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day}T${hh}:${mm}`;
+}
+
+export function parseDateTimeInput(dtStr: string): number {
+  const parsed = Date.parse(dtStr);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+export type DeadlineUrgency = 'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD';
+
+export interface LiveCountdownInfo {
+  label: string;
+  urgency: DeadlineUrgency;
+  diffMillis: number;
+}
+
+export function formatLiveCountdown(
+  deadlineMillis: number,
+  nowMillis = Date.now(),
+  queueStatus?: ShoeQueueStatus | string,
+  warningHours = 24,
+  criticalHours = 6,
+  isCompleted = false
+): LiveCountdownInfo {
+  if (queueStatus === 'HOLD' || queueStatus === 'BLOCKED') {
+    const diff = deadlineMillis - nowMillis;
+    return {
+      label: queueStatus === 'HOLD' ? 'On Hold (Menunggu)' : 'Blocked',
+      urgency: 'ON_HOLD',
+      diffMillis: diff,
+    };
+  }
+  if (isCompleted) {
+    return { label: 'Selesai', urgency: 'NORMAL', diffMillis: 0 };
+  }
+  const diff = deadlineMillis - nowMillis;
+  const abs = Math.abs(diff);
+  const totalMinutes = Math.floor(abs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+
+  const formatParts = () => {
+    if (days > 0) return `${days} hari ${hours} jam`;
+    if (hours > 0) return `${hours} jam ${mins} mnt`;
+    return `${Math.max(1, mins)} mnt`;
+  };
+
+  if (diff < 0) {
+    return {
+      label: `Overdue ${formatParts()}`,
+      urgency: 'OVERDUE',
+      diffMillis: diff,
+    };
+  }
+
+  const remainingHours = diff / 3_600_000;
+  const urgency: DeadlineUrgency =
+    remainingHours <= criticalHours ? 'CRITICAL' : remainingHours <= warningHours ? 'WARNING' : 'NORMAL';
+
+  return {
+    label: `Sisa ${formatParts()}`,
+    urgency,
+    diffMillis: diff,
+  };
 }
 
 export function currentPeriodMonth(millis = Date.now()): string {
@@ -288,15 +366,19 @@ export function buildPlainTextReceipt(
     return ' '.repeat(pad) + t;
   };
 
-  lines.push(centerText(settings.businessName.toUpperCase()));
+  lines.push(centerText((settings.businessName || 'RESHOES BANJARBARU').toUpperCase()));
   if (settings.tagline) lines.push(centerText(settings.tagline));
   if (settings.addressContact) lines.push(centerText(settings.addressContact));
   lines.push(divider);
   lines.push(centerText(settings.receiptTitle));
   lines.push(divider);
   lines.push(`No. Order : ${order.orderNumber}`);
+  if (order.partnerOrderNumber) {
+    lines.push(`No. Mitra : ${order.partnerOrderNumber}`);
+  }
+  lines.push(`Jenis     : ${ORDER_ENTITY_TYPE_LABELS[order.entityType ?? 'CUSTOMER']}`);
   lines.push(`Tanggal   : ${formatDateTime(order.createdAt)}`);
-  lines.push(`Pelanggan : ${order.customerName}`);
+  lines.push(`${order.entityType === 'PARTNER' ? 'Mitra' : 'Pelanggan'} : ${order.partnerName || order.customerName}`);
   if (settings.showCustomerPhone && order.customerPhone) {
     lines.push(`Telepon   : ${order.customerPhone}`);
   }
@@ -312,7 +394,8 @@ export function buildPlainTextReceipt(
     lines.push(`- ${order.totalShoes} pasang sepatu`);
   } else {
     shoes.forEach((s) => {
-      lines.push(`${s.shoeCode} • ${s.brand}${s.model ? ` ${s.model}` : ''}`);
+      const qLabel = s.queueCode ? `[${s.queueCode}] ` : '';
+      lines.push(`${qLabel}${s.shoeCode} • ${s.brand}${s.model ? ` ${s.model}` : ''}`);
       lines.push(`  ${s.serviceName}`);
       lines.push(`  Harga: ${formatRupiah(s.posPriceRp)}`);
     });
@@ -323,6 +406,7 @@ export function buildPlainTextReceipt(
   if (order.deliveryFeeRp > 0) lines.push(`Antar/Jmpt : ${formatRupiah(order.deliveryFeeRp)}`);
   if (order.discountRp > 0) lines.push(`Diskon     : -${formatRupiah(order.discountRp)}`);
   lines.push(`TOTAL      : ${formatRupiah(order.totalBillRp)}`);
+  lines.push(`DP Awal    : ${formatRupiah(order.downPaymentRp)}`);
   lines.push(`Dibayar    : ${formatRupiah(order.amountPaidRp)} (${order.paymentMethod || 'Tunai'})`);
   const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
   lines.push(`Sisa       : ${formatRupiah(remaining)}`);
@@ -335,6 +419,54 @@ export function buildPlainTextReceipt(
     lines.push(divider);
     lines.push(settings.closingMessage);
   }
+  return lines.join('\n');
+}
+
+export function buildPartnerDocumentText(params: {
+  docType: 'INVOICE' | 'NOTA' | 'KWITANSI';
+  order: Order;
+  shoes: Shoe[];
+  partner?: Partner | null;
+  transactions: PaymentTransaction[];
+  cashierName: string;
+}): string {
+  const { docType, order, shoes, partner, transactions, cashierName } = params;
+  const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+  const netCash = transactions.reduce((sum, tx) => sum + tx.amountRp, 0);
+  const actualCash = transactions.length > 0 ? netCash : order.amountPaidRp;
+  const lines: string[] = [
+    'RESHOES BANJARBARU',
+    `${docType} MITRA B2B / RESELLER`,
+    '==========================================',
+    `Nomor Dokumen : ${docType.slice(0, 3)}-${order.orderNumber}`,
+    `No. Order Mitra: ${order.partnerOrderNumber || order.orderNumber}`,
+    `Tanggal       : ${formatDateTime(order.createdAt)}`,
+    `Nama Mitra    : ${partner?.partnerName || order.partnerName || order.customerName}`,
+    `PIC / Kontak  : ${partner?.contactPerson || '-'} (${partner?.phone || order.customerPhone || '-'})`,
+    `Termin Bayar  : ${partner?.paymentTerms || 'Sesuai Kesepakatan'}`,
+    `Admin / Kasir : ${cashierName}`,
+    '------------------------------------------',
+    'DAFTAR SEPATU & LAYANAN:',
+  ];
+  shoes.forEach((s, idx) => {
+    lines.push(
+      `${idx + 1}. [${s.queueCode || s.shoeCode}] ${s.shoeCode} | ${s.brand} ${s.model || ''} (${s.color || '-'})`
+    );
+    lines.push(`   Layanan: ${s.serviceName} -> ${formatRupiah(s.posPriceRp)}`);
+  });
+  lines.push('------------------------------------------');
+  lines.push(`Total Tagihan    : ${formatRupiah(order.totalBillRp)}`);
+  lines.push(`DP Tercatat      : ${formatRupiah(order.downPaymentRp)}`);
+  lines.push(`Uang Diterima    : ${formatRupiah(actualCash)}`);
+  lines.push(`Sisa Tagihan     : ${formatRupiah(remaining)}`);
+  lines.push(`Status Pembayaran: ${ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}`);
+  if (docType === 'KWITANSI') {
+    lines.push('------------------------------------------');
+    lines.push('KWITANSI INI MENCERMINKAN UANG YANG BENAR-BENAR DITERIMA:');
+    lines.push(`Nominal Kas Diterima: ${formatRupiah(actualCash)}`);
+  }
+  lines.push('==========================================');
+  lines.push('ReShoes Banjarbaru • Refresh Your Shoes');
   return lines.join('\n');
 }
 

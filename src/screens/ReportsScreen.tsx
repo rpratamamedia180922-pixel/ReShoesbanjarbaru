@@ -1,13 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { FileText, Printer } from 'lucide-react';
+import { CalendarRange, FileText, Printer } from 'lucide-react';
 import {
   EmptyStateCard,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
 } from '../components/SharedComponents';
+import { buildOperationalPeriodReport, OperationalPeriodReport } from '../domain/operationalEngine';
 import { useReShoes } from '../store/ReShoesContext';
-import { REPORT_TYPE_META, ReportType } from '../types/models';
+import {
+  OPERATIONAL_PERIOD_LABELS,
+  OperationalReportPeriod,
+  REPORT_TYPE_META,
+  ReportType,
+} from '../types/models';
 import {
   currentPeriodMonth,
   formatDate,
@@ -21,6 +27,7 @@ export const ReportsScreen: React.FC = () => {
   const { state, isManager } = useReShoes();
   const [periodMonth, setPeriodMonth] = useState(currentPeriodMonth());
   const [previewType, setPreviewType] = useState<ReportType | null>(null);
+  const [periodicPreview, setPeriodicPreview] = useState<OperationalReportPeriod | null>(null);
   const [renderTimestamp] = useState(() => Date.now());
 
   const monthOptions = useMemo(() => {
@@ -28,6 +35,39 @@ export const ReportsScreen: React.FC = () => {
     state.orders.forEach((o) => set.add(currentPeriodMonth(o.createdAt)));
     return Array.from(set).sort().reverse();
   }, [state.orders]);
+
+  const activePeriodicReport: OperationalPeriodReport | null = useMemo(() => {
+    if (!periodicPreview) return null;
+    return buildOperationalPeriodReport({
+      periodType: periodicPreview,
+      orders: state.orders,
+      shoes: state.shoes,
+      assignments: state.assignments,
+      technicians: state.technicians,
+      qcInspections: state.qcInspections,
+      earnings: state.earnings,
+      holdRequests: state.holdRequests,
+      reworkRecords: state.reworkRecords,
+      pairInventoryUsage: state.pairInventoryUsage,
+      paymentTransactions: state.paymentTransactions,
+      settings: state.settings,
+      nowMillis: renderTimestamp,
+    });
+  }, [
+    periodicPreview,
+    state.orders,
+    state.shoes,
+    state.assignments,
+    state.technicians,
+    state.qcInspections,
+    state.earnings,
+    state.holdRequests,
+    state.reworkRecords,
+    state.pairInventoryUsage,
+    state.paymentTransactions,
+    state.settings,
+    renderTimestamp,
+  ]);
 
   if (!isManager) {
     return (
@@ -69,8 +109,8 @@ export const ReportsScreen: React.FC = () => {
             <table className="w-full border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                  <th className="py-2">Kode</th>
-                  <th className="py-2">Pelanggan</th>
+                  <th className="py-2">Antrean / Kode</th>
+                  <th className="py-2">Pelanggan / Mitra</th>
                   <th className="py-2">Sepatu & Layanan</th>
                   <th className="py-2">Status</th>
                 </tr>
@@ -78,12 +118,15 @@ export const ReportsScreen: React.FC = () => {
               <tbody className="divide-y divide-slate-200">
                 {periodShoes.map((s) => (
                   <tr key={s.id}>
-                    <td className="font-mono py-2 font-bold">{s.shoeCode}</td>
-                    <td className="py-2">{s.customerName}</td>
+                    <td className="font-mono py-2 font-bold">
+                      {s.queueCode ? `${s.queueCode} • ` : ''}
+                      {s.shoeCode}
+                    </td>
+                    <td className="py-2">{s.partnerName ? `Mitra: ${s.partnerName}` : s.customerName}</td>
                     <td className="py-2">
                       {s.brand} {s.model} • {s.serviceName}
                     </td>
-                    <td className="py-2">{s.status}</td>
+                    <td className="py-2">{s.queueStatus === 'HOLD' ? 'HOLD' : s.status}</td>
                   </tr>
                 ))}
               </tbody>
@@ -211,7 +254,7 @@ export const ReportsScreen: React.FC = () => {
             <thead>
               <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
                 <th className="py-2">Order</th>
-                <th className="py-2">Pelanggan</th>
+                <th className="py-2">Tipe & Pelanggan</th>
                 <th className="py-2 text-right">Total Tagihan</th>
                 <th className="py-2 text-right">Dibayar</th>
                 <th className="py-2 text-center">Status</th>
@@ -221,7 +264,9 @@ export const ReportsScreen: React.FC = () => {
               {periodOrders.map((o) => (
                 <tr key={o.id}>
                   <td className="font-mono py-2 font-bold">{o.orderNumber}</td>
-                  <td className="py-2">{o.customerName}</td>
+                  <td className="py-2">
+                    {o.entityType === 'PARTNER' ? `Mitra: ${o.partnerName || o.customerName}` : `Retail: ${o.customerName}`}
+                  </td>
                   <td className="font-mono py-2 text-right">{formatRupiah(o.totalBillRp)}</td>
                   <td className="font-mono py-2 text-right">{formatRupiah(o.amountPaidRp)}</td>
                   <td className="py-2 text-center">{o.status}</td>
@@ -260,10 +305,10 @@ export const ReportsScreen: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <SectionHeader
         title="Pusat Laporan Operasional & Cetak PDF"
-        subtitle="7 laporan standar workshop siap pratinjau dan cetak/simpan ke PDF"
+        subtitle="Laporan Bisnis Periodik (Harian, Mingguan, Bulanan) serta 7 laporan detail workshop siap PDF"
         action={
           <select
             value={periodMonth}
@@ -278,6 +323,46 @@ export const ReportsScreen: React.FC = () => {
           </select>
         }
       />
+
+      {/* Periodic Business Reports (Daily / Weekly / Monthly) */}
+      <ReShoesCard className="space-y-3">
+        <div className="flex items-center gap-2">
+          <CalendarRange className="h-4 w-4 text-[var(--brand-gold)]" />
+          <div>
+            <h3 className="text-sm font-extrabold">Laporan Bisnis Periodik ReShoes Banjarbaru (Print-Ready PDF)</h3>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Ringkasan terpadu Retail vs Mitra B2B, Kas Diterima, Revenue Diakui, HPP, SLA, Waiting Queue, dan Narasi 4-Layer.
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {(['DAILY', 'WEEKLY', 'MONTHLY'] as OperationalReportPeriod[]).map((p) => (
+            <div
+              key={p}
+              className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3"
+            >
+              <div>
+                <div className="text-sm font-extrabold">{OPERATIONAL_PERIOD_LABELS[p]}</div>
+                <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                  {p === 'DAILY'
+                    ? 'Ringkasan aktivitas masuk, selesai QC, kas hari ini, dan antrean kritis.'
+                    : p === 'WEEKLY'
+                      ? 'Performa 7 hari berjalan, SLA tim, dan bottleneck tahapan mingguan.'
+                      : 'Rekap bulanan lengkap Retail + Mitra B2B, profit kotor, & produktivitas.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPeriodicPreview(p)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Cetak {OPERATIONAL_PERIOD_LABELS[p]}
+              </button>
+            </div>
+          ))}
+        </div>
+      </ReShoesCard>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
         {(Object.keys(REPORT_TYPE_META) as ReportType[]).map((rt) => (
@@ -309,7 +394,7 @@ export const ReportsScreen: React.FC = () => {
         {previewType && (
           <div className="space-y-4">
             <div className="border-b border-slate-300 pb-3">
-              <div className="text-base font-extrabold">{state.settings.shopName}</div>
+              <div className="text-base font-extrabold">{state.settings.shopName || 'ReShoes Banjarbaru'}</div>
               <div className="text-xs font-bold text-slate-700">{REPORT_TYPE_META[previewType].title}</div>
               <div className="text-[11px] text-slate-500">
                 Periode: {formatPeriodMonthLabel(periodMonth)} • Dicetak: {formatDateTime(renderTimestamp)}
@@ -319,6 +404,124 @@ export const ReportsScreen: React.FC = () => {
           </div>
         )}
       </PrintableDocumentModal>
+
+      <PrintableDocumentModal
+        open={Boolean(activePeriodicReport)}
+        onClose={() => setPeriodicPreview(null)}
+        title={
+          activePeriodicReport
+            ? `${OPERATIONAL_PERIOD_LABELS[activePeriodicReport.periodType]} • ${activePeriodicReport.periodLabel}`
+            : ''
+        }
+      >
+        {activePeriodicReport && (
+          <div className="space-y-4 text-xs text-slate-900">
+            <div className="flex items-start justify-between border-b-2 border-slate-900 pb-3">
+              <div>
+                <h1 className="text-lg font-extrabold">{state.settings.shopName || 'ReShoes Banjarbaru'}</h1>
+                <p className="text-sm font-bold">{OPERATIONAL_PERIOD_LABELS[activePeriodicReport.periodType]}</p>
+                <p className="text-slate-500">Periode: {activePeriodicReport.periodLabel}</p>
+              </div>
+              <div className="text-right text-[11px] text-slate-500">
+                <div>Dicetak: {formatDateTime(activePeriodicReport.generatedAt)}</div>
+                <div>
+                  SLA Hold: {state.settings.slaIncludeHoldTime ? 'Dihitung' : 'Dikecualikan'}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3 sm:grid-cols-4">
+              <div>
+                <div className="text-[10px] text-slate-500">Order (Retail / Mitra)</div>
+                <div className="font-mono font-extrabold">
+                  {activePeriodicReport.summary.ordersCount} ({activePeriodicReport.summary.retailOrdersCount} /{' '}
+                  {activePeriodicReport.summary.partnerOrdersCount})
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Pasang Masuk / Selesai</div>
+                <div className="font-mono font-extrabold">
+                  {activePeriodicReport.summary.pairsReceivedCount} / {activePeriodicReport.summary.pairsCompletedCount} psg
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Kas Diterima Aktual</div>
+                <div className="font-mono font-extrabold">{formatRupiah(activePeriodicReport.summary.cashReceivedRp)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Laba Kotor (Gross Profit)</div>
+                <div className="font-mono font-extrabold">{formatRupiah(activePeriodicReport.summary.grossProfitRp)}</div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 p-3 space-y-1">
+              <div className="font-extrabold">Ringkasan Analitik 4-Layer</div>
+              <p>{activePeriodicReport.narrative.descriptive}</p>
+              <p className="text-slate-700">{activePeriodicReport.narrative.diagnostic}</p>
+              <p className="text-slate-700">{activePeriodicReport.narrative.predictive}</p>
+            </div>
+
+            {activePeriodicReport.overdueShoes.length > 0 && (
+              <div>
+                <h3 className="mb-1.5 font-extrabold text-red-700">
+                  Sepatu Kritis / Overdue ({activePeriodicReport.overdueShoes.length})
+                </h3>
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
+                      <th className="py-1.5">Antrean</th>
+                      <th className="py-1.5">Pelanggan / Mitra</th>
+                      <th className="py-1.5">Layanan</th>
+                      <th className="py-1.5">Status Waktu</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {activePeriodicReport.overdueShoes.map((item) => (
+                      <tr key={item.shoeCode}>
+                        <td className="font-mono py-1.5 font-bold">{item.queueCode}</td>
+                        <td className="py-1.5">{item.customerName}</td>
+                        <td className="py-1.5">{item.serviceName}</td>
+                        <td className="py-1.5 font-bold text-red-700">{item.countdownLabel}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div>
+              <h3 className="mb-1.5 font-extrabold">Performa Teknisi Periode</h3>
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
+                    <th className="py-1.5">Teknisi</th>
+                    <th className="py-1.5 text-right">Tahap</th>
+                    <th className="py-1.5 text-right">QC Pass</th>
+                    <th className="py-1.5 text-right">SLA On-Time</th>
+                    <th className="py-1.5 text-right">Upah</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {activePeriodicReport.technicianRows.map((t) => (
+                    <tr key={t.technicianId}>
+                      <td className="py-1.5 font-bold">{t.technicianName}</td>
+                      <td className="font-mono py-1.5 text-right">{t.completedStages}</td>
+                      <td className="font-mono py-1.5 text-right">
+                        {t.qcPassRatePct !== null ? `${t.qcPassRatePct.toFixed(1)}%` : '-'}
+                      </td>
+                      <td className="font-mono py-1.5 text-right">
+                        {t.slaRatePct !== null ? `${t.slaRatePct.toFixed(1)}%` : '-'}
+                      </td>
+                      <td className="font-mono py-1.5 text-right font-bold">{formatRupiah(t.earningsRp)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </PrintableDocumentModal>
     </div>
   );
 };
+

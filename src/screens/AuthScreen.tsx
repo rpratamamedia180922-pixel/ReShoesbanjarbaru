@@ -41,31 +41,31 @@ export const AuthScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] px-4 py-8 text-[var(--text-primary)] sm:px-6">
+    <div className="bg-grain-canvas min-h-screen bg-[var(--bg)] px-4 py-8 text-[var(--text-primary)] sm:px-6">
       <div className="mx-auto max-w-4xl space-y-6">
         {/* Hero Brand Card */}
-        <div className="relative overflow-hidden rounded-3xl border border-[var(--border-default)] bg-[#101C28] text-white shadow-xl">
+        <div className="bento-hero-glow relative overflow-hidden rounded-3xl border border-[var(--border-default)] bg-[#101C28] text-white shadow-xl">
           <img
             src="/images/hero-workshop.jpg"
-            alt="Workshop ReShoes"
+            alt="Workshop ReShoes Banjarbaru"
             className="absolute inset-0 h-full w-full object-cover opacity-25"
           />
           <div className="relative z-10 flex flex-col justify-between gap-6 p-6 sm:flex-row sm:items-center sm:p-8">
             <div className="flex items-center gap-4">
               <img
                 src="/images/reshoes-logo.png"
-                alt="ReShoes Logo"
+                alt="ReShoes Banjarbaru Logo"
                 className="h-16 w-16 rounded-2xl border border-white/15 bg-[#101C28] object-cover shadow-md"
               />
               <div>
-                <div className="text-xs font-bold uppercase tracking-widest text-[#E5B339]">
+                <div className="text-xs font-bold uppercase tracking-widest text-[#FACC15]">
                   Workshop Operations & Financial OS
                 </div>
                 <h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">
-                  ReShoes Shoecare
+                  ReShoes Banjarbaru
                 </h1>
                 <p className="mt-1 text-xs text-slate-300 sm:text-sm">
-                  Sistem produksi per-tahap, POS & thermal receipt, QC, payroll teknisi, hingga laba rugi akrual Owner.
+                  Sistem produksi per-tahap, POS & thermal receipt, QC, payroll teknisi, database mitra, hingga analitik Owner.
                 </p>
               </div>
             </div>
@@ -293,6 +293,9 @@ export const AuthScreen: React.FC = () => {
             )}
           </ReShoesCard>
         )}
+        <footer className="border-t border-[var(--divider-subtle)] pt-4 text-center text-[11px] text-[var(--text-muted)]">
+          ReShoes Banjarbaru • Workshop Operations &amp; Financial OS • Created by <span className="font-semibold text-[var(--text-secondary)]">Rio Pratama</span>
+        </footer>
       </div>
     </div>
   );

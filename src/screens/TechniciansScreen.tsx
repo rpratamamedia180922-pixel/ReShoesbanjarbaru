@@ -1,18 +1,34 @@
 import React, { useState } from 'react';
-import { Edit3, Plus, Users } from 'lucide-react';
+import { Edit3, Plus, Settings2, Users } from 'lucide-react';
 import {
   ModalDialog,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
 } from '../components/SharedComponents';
+import { DEFAULT_TECHNICIAN_LEVEL_RATES_RP } from '../data/masterData';
 import { useReShoes } from '../store/ReShoesContext';
-import { SERVICE_CODE_LABELS, ServiceCode, Technician } from '../types/models';
+import {
+  SERVICE_CODE_LABELS,
+  ServiceCode,
+  TECHNICIAN_LEVEL_LABELS,
+  Technician,
+  TechnicianLevelCode,
+  WAGE_POLICY_METHOD_LABELS,
+  WagePolicyMethod,
+} from '../types/models';
 import { formatRupiah, generateId } from '../utils/formatters';
 
 export const TechniciansScreen: React.FC = () => {
-  const { state, isManager, saveTechnician, showToast } = useReShoes();
+  const { state, isManager, isOwner, isAdmin, saveTechnician, updateSystemSettings, showToast } = useReShoes();
   const [editingTech, setEditingTech] = useState<Technician | null>(null);
+  const [policyMethod, setPolicyMethod] = useState<WagePolicyMethod>(state.settings.wagePolicyMethod ?? 'STAGE_BASED');
+  const [hybridPct, setHybridPct] = useState<number>(state.settings.hybridStageSharePct ?? 50);
+  const [levelRates, setLevelRates] = useState<Record<TechnicianLevelCode, number>>(
+    state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP
+  );
+
+  const canConfigureWagePolicy = isOwner || isAdmin;
 
   const openNew = () => {
     setEditingTech({
@@ -20,6 +36,8 @@ export const TechniciansScreen: React.FC = () => {
       name: '',
       phone: '',
       roleTitle: 'TECHNICIAN',
+      level: 'JUNIOR',
+      baseWageRateRp: (state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP).JUNIOR,
       skills: ['DEEP_CLEAN', 'REGLUE'],
       active: true,
       maxActiveTasks: 3,
@@ -40,8 +58,8 @@ export const TechniciansScreen: React.FC = () => {
   return (
     <div className="space-y-5">
       <SectionHeader
-        title="Tim Teknisi & Kapasitas Workshop"
-        subtitle="Pantau beban tugas aktif, keahlian layanan, QC pass rate & total upah teknisi"
+        title="Tim Teknisi & Kebijakan Upah"
+        subtitle="Kelola level teknisi (Junior–Specialist), tarif dasar, kapasitas tugas, dan metode perhitungan upah tanpa double counting"
         action={
           isManager ? (
             <button
@@ -55,6 +73,96 @@ export const TechniciansScreen: React.FC = () => {
           ) : null
         }
       />
+
+      {/* Workshop Wage Policy Card */}
+      <ReShoesCard className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Settings2 className="h-4 w-4 text-[var(--primary)]" />
+            <div>
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-primary)]">
+                Kebijakan Penggajian Teknisi Aktif
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Mode dipilih workshop menentukan snapshot upah per tahap saat diklaim/QC tanpa penghitungan ganda.
+              </p>
+            </div>
+          </div>
+          <StatusBadge label={WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'STAGE_BASED']} tone="gold" />
+        </div>
+
+        {canConfigureWagePolicy && (
+          <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3 text-xs">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-bold">Metode Perhitungan Upah</label>
+                <select
+                  value={policyMethod}
+                  onChange={(e) => setPolicyMethod(e.target.value as WagePolicyMethod)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                >
+                  {(Object.keys(WAGE_POLICY_METHOD_LABELS) as WagePolicyMethod[]).map((m) => (
+                    <option key={m} value={m}>
+                      {WAGE_POLICY_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {policyMethod === 'HYBRID' && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Bobot Tarif Tahap (%) vs Level Teknisi</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={hybridPct}
+                    onChange={(e) => setHybridPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                  />
+                  <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                    Tahap {hybridPct}% + Level Teknisi {100 - hybridPct}%
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {(Object.keys(TECHNICIAN_LEVEL_LABELS) as TechnicianLevelCode[]).map((lvl) => (
+                <div key={lvl}>
+                  <label className="mb-1 block text-[10px] font-bold text-[var(--text-muted)]">
+                    Tarif {TECHNICIAN_LEVEL_LABELS[lvl]}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={levelRates[lvl] ?? 0}
+                    onChange={(e) =>
+                      setLevelRates((prev) => ({ ...prev, [lvl]: Math.max(0, Number(e.target.value) || 0) }))
+                    }
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() =>
+                  void updateSystemSettings({
+                    wagePolicyMethod: policyMethod,
+                    hybridStageSharePct: hybridPct,
+                    levelRatesRp: levelRates,
+                  })
+                }
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              >
+                Simpan Kebijakan Upah
+              </button>
+            </div>
+          </div>
+        )}
+      </ReShoesCard>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {state.technicians.map((tech) => {
@@ -72,6 +180,8 @@ export const TechniciansScreen: React.FC = () => {
           const totalEarnings = state.earnings
             .filter((e) => e.technicianId === tech.id)
             .reduce((sum, e) => sum + e.amountRp, 0);
+          const lvl = tech.level ?? 'JUNIOR';
+          const rate = tech.baseWageRateRp ?? (state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP)[lvl];
 
           return (
             <ReShoesCard key={tech.id} className="space-y-3">
@@ -81,8 +191,13 @@ export const TechniciansScreen: React.FC = () => {
                     <Users className="h-5 w-5" />
                   </div>
                   <div>
-                    <div className="text-sm font-extrabold">{tech.name}</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">{tech.phone || 'No. HP belum diisi'}</div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-extrabold">{tech.name}</span>
+                      <StatusBadge label={TECHNICIAN_LEVEL_LABELS[lvl]} tone="gold" />
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {tech.phone || 'No. HP belum diisi'} • Tarif dasar {formatRupiah(rate)}/tahap
+                    </div>
                   </div>
                 </div>
                 <StatusBadge
@@ -120,11 +235,19 @@ export const TechniciansScreen: React.FC = () => {
                 <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => setEditingTech({ ...tech })}
+                    onClick={() =>
+                      setEditingTech({
+                        ...tech,
+                        level: tech.level ?? 'JUNIOR',
+                        baseWageRateRp:
+                          tech.baseWageRateRp ??
+                          (state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP)[tech.level ?? 'JUNIOR'],
+                      })
+                    }
                     className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
                   >
                     <Edit3 className="h-3.5 w-3.5" />
-                    Edit Profil & Skill
+                    Edit Level, Tarif & Skill
                   </button>
                 </div>
               )}
@@ -164,6 +287,41 @@ export const TechniciansScreen: React.FC = () => {
                 onChange={(e) => setEditingTech({ ...editingTech, name: e.target.value })}
                 className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-bold">Level Teknisi</label>
+                <select
+                  value={editingTech.level ?? 'JUNIOR'}
+                  onChange={(e) => {
+                    const nextLevel = e.target.value as TechnicianLevelCode;
+                    setEditingTech({
+                      ...editingTech,
+                      level: nextLevel,
+                      baseWageRateRp: (state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP)[nextLevel],
+                    });
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                >
+                  {(Object.keys(TECHNICIAN_LEVEL_LABELS) as TechnicianLevelCode[]).map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {TECHNICIAN_LEVEL_LABELS[lvl]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Tarif Dasar Teknisi (Rp)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editingTech.baseWageRateRp ?? 0}
+                  onChange={(e) =>
+                    setEditingTech({ ...editingTech, baseWageRateRp: Math.max(0, Number(e.target.value) || 0) })
+                  }
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>

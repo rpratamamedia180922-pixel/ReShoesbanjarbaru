@@ -185,12 +185,22 @@ export const FINANCIAL_CATEGORY_LABELS: Record<FinancialCategory, { label: strin
   OTHER_OPERATIONAL_REVENUE: { label: 'Pendapatan Operasional Lainnya', shortLabel: 'Lainnya' },
 };
 
-export type OrderPaymentStatus = 'UNPAID' | 'DP' | 'PAID';
+export type OrderEntityType = 'CUSTOMER' | 'PARTNER';
+
+export const ORDER_ENTITY_TYPE_LABELS: Record<OrderEntityType, string> = {
+  CUSTOMER: 'Customer Retail',
+  PARTNER: 'Mitra B2B / Reseller',
+};
+
+export type OrderPaymentStatus = 'UNPAID' | 'DP' | 'PARTIAL' | 'PAID' | 'REFUNDED' | 'CANCELLED';
 
 export const ORDER_PAYMENT_STATUS_LABELS: Record<OrderPaymentStatus, string> = {
   UNPAID: 'Belum Bayar',
   DP: 'DP / Sebagian',
+  PARTIAL: 'Cicilan / Sebagian',
   PAID: 'Lunas',
+  REFUNDED: 'Refund',
+  CANCELLED: 'Dibatalkan',
 };
 
 export type OrderSource = 'POS_COUNTER' | 'WHATSAPP' | 'B2B' | 'RESELLER';
@@ -409,6 +419,25 @@ export interface WorkshopInvite {
   createdAt: number;
 }
 
+export type TechnicianLevelCode = 'JUNIOR' | 'INTERMEDIATE' | 'SENIOR' | 'SPECIALIST';
+
+export const TECHNICIAN_LEVEL_LABELS: Record<TechnicianLevelCode, string> = {
+  JUNIOR: 'Junior',
+  INTERMEDIATE: 'Intermediate',
+  SENIOR: 'Senior',
+  SPECIALIST: 'Specialist',
+};
+
+export type WagePolicyMethod = 'STAGE_BASED' | 'TECHNICIAN_BASED' | 'HYBRID';
+
+export const WAGE_POLICY_METHOD_LABELS: Record<WagePolicyMethod, string> = {
+  STAGE_BASED: 'Stage-Based (Tarif Tahapan)',
+  TECHNICIAN_BASED: 'Technician-Based (Tarif Level Teknisi)',
+  HYBRID: 'Hybrid (Kombinasi Tahap + Level)',
+};
+
+export type EarningApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'PAID';
+
 export interface Technician {
   id: string;
   linkedAccountId?: string | null;
@@ -416,6 +445,8 @@ export interface Technician {
   phone?: string | null;
   roleTitle: AppRole;
   skills: ServiceCode[];
+  level?: TechnicianLevelCode;
+  baseWageRateRp?: number;
   active: boolean;
   maxActiveTasks: number;
   createdAt: number;
@@ -501,6 +532,11 @@ export interface InventoryMovement {
 export interface Order {
   id: string;
   orderNumber: string;
+  entityType?: OrderEntityType;
+  customerId?: string | null;
+  partnerId?: string | null;
+  partnerName?: string | null;
+  partnerOrderNumber?: string | null;
   customerName: string;
   customerPhone?: string | null;
   notes?: string | null;
@@ -515,6 +551,7 @@ export interface Order {
   expressFeeRp: number;
   deliveryFeeRp: number;
   discountRp: number;
+  otherDirectCostRp?: number;
   totalBillRp: number;
   downPaymentRp: number;
   amountPaidRp: number;
@@ -538,6 +575,11 @@ export interface Shoe {
   orderId: string;
   orderNumber: string;
   shoeCode: string;
+  queueCode?: string;
+  entityType?: OrderEntityType;
+  customerId?: string | null;
+  partnerId?: string | null;
+  partnerName?: string | null;
   customerName: string;
   brand: string;
   model?: string | null;
@@ -561,12 +603,17 @@ export interface Shoe {
   financialCategory: FinancialCategory;
   posPriceRp: number;
   directMaterialCostRp: number;
+  otherDirectCostRp?: number;
   recognizedRevenueAtMillis?: number | null;
   globalQueueSeq?: number;
   queueStatus?: ShoeQueueStatus;
   holdReason?: string | null;
   heldById?: string | null;
   heldAtMillis?: number | null;
+  stageTransitionFlag?: boolean;
+  lastStageTransitionAtMillis?: number | null;
+  isExpressPriority?: boolean;
+  priorityReason?: string | null;
 }
 
 export interface WorkAssignment {
@@ -658,6 +705,10 @@ export interface TechnicianEarning {
   id: string;
   technicianId: string;
   technicianName: string;
+  technicianLevel?: TechnicianLevelCode;
+  wageMethod?: WagePolicyMethod;
+  wageRateSnapshotRp?: number;
+  approvalStatus?: EarningApprovalStatus;
   assignmentId: string;
   shoeId: string;
   shoeCode: string;
@@ -752,12 +803,20 @@ export interface SystemSettings {
   shopName: string;
   maxActiveTasksPerTech: number;
   orderSequence: number;
+  queueSequenceCounter?: number;
   biMonthlyCycleMonths: number;
   lastArchivePeriod?: string | null;
   nextArchiveSchedule?: string | null;
   imageStorageProvider: ImageStorageProvider;
   driveWebAppUrl?: string | null;
   driveRootFolderId?: string | null;
+  googleSheetId?: string | null;
+  wagePolicyMethod?: WagePolicyMethod;
+  levelRatesRp?: Record<TechnicianLevelCode, number>;
+  hybridStageSharePct?: number;
+  deadlineWarningHours?: number;
+  deadlineCriticalHours?: number;
+  slaIncludeHoldTime?: boolean;
   updatedAt: number;
 }
 
@@ -886,6 +945,8 @@ export interface StageProgressHistory {
   assignmentId: string;
   stageCode: string;
   stageName: string;
+  previousStageName?: string | null;
+  nextStageName?: string | null;
   previousStatus: string;
   newStatus: string;
   actorId: string;
@@ -907,16 +968,24 @@ export interface NewShoeInput {
   financialCategory: FinancialCategory;
   posPriceRp: number;
   directMaterialCostRp: number;
+  otherDirectCostRp?: number;
+  deadlineMillis?: number;
   linkedInventoryItemId?: string | null;
   inventoryUsageQty: number;
 }
 
 export interface PosOrderBillingInput {
+  entityType?: OrderEntityType;
+  customerId?: string | null;
+  partnerId?: string | null;
+  partnerOrderNumber?: string | null;
   expressFeeRp: number;
   deliveryFeeRp: number;
   discountRp: number;
+  otherDirectCostRp?: number;
   amountPaidRp: number;
   paymentMethod: string;
+  paymentNotes?: string | null;
   orderSource: OrderSource;
 }
 
@@ -969,6 +1038,8 @@ export type ProductionNotificationType =
   | 'OVERDUE'
   | 'REWORK'
   | 'HOLD'
+  | 'HOLD_APPROVED'
+  | 'HOLD_REJECTED'
   | 'QC_APPROVED';
 
 export const PRODUCTION_NOTIFICATION_LABELS: Record<ProductionNotificationType, string> = {
@@ -978,7 +1049,9 @@ export const PRODUCTION_NOTIFICATION_LABELS: Record<ProductionNotificationType, 
   REMINDER: 'Pengingat',
   OVERDUE: 'Keterlambatan',
   REWORK: 'Rework',
-  HOLD: 'Order Ditahan',
+  HOLD: 'Permintaan Hold',
+  HOLD_APPROVED: 'Hold Disetujui',
+  HOLD_REJECTED: 'Hold Ditolak',
   QC_APPROVED: 'QC Disetujui',
 };
 
@@ -1026,6 +1099,216 @@ export interface ProductionAuditLog {
   createdAt: number;
 }
 
+export type CustomerSegment = 'NEW' | 'REPEAT' | 'VIP' | 'B2B_PARTNER';
+
+export const CUSTOMER_SEGMENT_LABELS: Record<CustomerSegment, string> = {
+  NEW: 'Pelanggan Baru',
+  REPEAT: 'Repeat Customer',
+  VIP: 'Pelanggan VIP',
+  B2B_PARTNER: 'Mitra / Reseller',
+};
+
+export interface Customer {
+  id: string;
+  customerCode: string;
+  name: string;
+  phone: string;
+  address?: string | null;
+  firstTxAt?: number | null;
+  lastTxAt?: number | null;
+  totalOrders: number;
+  totalPairs: number;
+  totalSpentRp: number;
+  segment: CustomerSegment;
+  notes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PartnerType = 'RESELLER' | 'CORPORATE' | 'COMMUNITY' | 'LAUNDRY_PARTNER';
+
+export const PARTNER_TYPE_LABELS: Record<PartnerType, string> = {
+  RESELLER: 'Reseller / Titip Sepatu',
+  CORPORATE: 'Korporat / Instansi',
+  COMMUNITY: 'Komunitas / Klub',
+  LAUNDRY_PARTNER: 'Mitra Laundry / Retail',
+};
+
+export type PartnerStatus = 'ACTIVE' | 'INACTIVE';
+
+export interface PartnerPricingRule {
+  id: string;
+  partnerId: string;
+  catalogCode: string;
+  serviceName: string;
+  partnerPriceRp: number;
+  notes?: string | null;
+}
+
+export interface Partner {
+  id: string;
+  partnerCode: string;
+  partnerName: string;
+  contactPerson: string;
+  phone: string;
+  address?: string | null;
+  partnerType: PartnerType;
+  paymentTerms: string;
+  status: PartnerStatus;
+  notes?: string | null;
+  pricingRules: PartnerPricingRule[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PairInventoryUsageStatus = 'RESERVED' | 'ISSUED' | 'CONSUMED' | 'RETURNED' | 'REVERSED';
+
+export const PAIR_INVENTORY_USAGE_LABELS: Record<PairInventoryUsageStatus, string> = {
+  RESERVED: 'Dipesan (Reserved)',
+  ISSUED: 'Dikeluarkan (Issued)',
+  CONSUMED: 'Terpakai (Consumed)',
+  RETURNED: 'Dikembalikan (Returned)',
+  REVERSED: 'Dibatalkan (Reversed)',
+};
+
+export interface PairInventoryUsage {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  shoeId: string;
+  shoeCode: string;
+  inventoryItemId: string;
+  inventoryItemName: string;
+  unit: string;
+  quantityUsed: number;
+  unitCostRp: number;
+  totalCostRp: number;
+  stockBefore: number;
+  stockAfter: number;
+  status: PairInventoryUsageStatus;
+  notes?: string | null;
+  actorId: string;
+  actorName: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PaymentTransactionType = 'DP' | 'PAYMENT' | 'REFUND' | 'REVERSAL';
+
+export const PAYMENT_TX_TYPE_LABELS: Record<PaymentTransactionType, string> = {
+  DP: 'Down Payment (DP)',
+  PAYMENT: 'Pembayaran / Pelunasan',
+  REFUND: 'Refund',
+  REVERSAL: 'Reversal Pembatalan',
+};
+
+export interface PaymentTransaction {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  entityType: OrderEntityType;
+  customerId?: string | null;
+  partnerId?: string | null;
+  transactionType: PaymentTransactionType;
+  amountRp: number;
+  method: string;
+  paymentDateMillis: number;
+  notes?: string | null;
+  reversedTransactionId?: string | null;
+  actorId: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export type HoldRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'RELEASED';
+
+export const HOLD_REQUEST_STATUS_LABELS: Record<HoldRequestStatus, string> = {
+  PENDING: 'Menunggu Review Owner/Admin',
+  APPROVED: 'Disetujui (On Hold)',
+  REJECTED: 'Ditolak',
+  CANCELLED: 'Dibatalkan',
+  RELEASED: 'Dilanjutkan (Released)',
+};
+
+export interface HoldRequest {
+  id: string;
+  shoeId: string;
+  shoeCode: string;
+  orderId: string;
+  orderNumber: string;
+  technicianId: string;
+  technicianName: string;
+  requestedByAccountId: string;
+  reason: string;
+  requestedDurationMinutes: number;
+  status: HoldRequestStatus;
+  reviewedById?: string | null;
+  reviewedByName?: string | null;
+  reviewNotes?: string | null;
+  reviewedAt?: number | null;
+  releasedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ReworkDefectCategory =
+  | 'WORKMANSHIP'
+  | 'MATERIAL_QUALITY'
+  | 'PRIOR_DAMAGE'
+  | 'DIAGNOSIS_ERROR'
+  | 'EXTERNAL_FACTOR'
+  | 'CUSTOMER_REQUEST';
+
+export const REWORK_DEFECT_LABELS: Record<ReworkDefectCategory, string> = {
+  WORKMANSHIP: 'Kesalahan Pengerjaan',
+  MATERIAL_QUALITY: 'Kualitas Material',
+  PRIOR_DAMAGE: 'Kerusakan Sebelumnya',
+  DIAGNOSIS_ERROR: 'Kesalahan Diagnosis',
+  EXTERNAL_FACTOR: 'Faktor Eksternal',
+  CUSTOMER_REQUEST: 'Permintaan Customer',
+};
+
+export interface ReworkRecord {
+  id: string;
+  shoeId: string;
+  shoeCode: string;
+  orderId: string;
+  originalServiceName: string;
+  originalTechnicianId?: string | null;
+  originalTechnicianName?: string | null;
+  reworkReason: string;
+  defectCategory: ReworkDefectCategory;
+  responsibleTechnicianId?: string | null;
+  responsibleTechnicianName?: string | null;
+  additionalMaterialCostRp: number;
+  additionalLaborCostRp: number;
+  reworkDateMillis: number;
+  inspectorId: string;
+  inspectorName: string;
+  createdAt: number;
+}
+
+export interface GoogleSyncLog {
+  id: string;
+  syncType: 'DOCS_CUSTOMER' | 'DOCS_DOCUMENT' | 'SHEETS_CUSTOMERS';
+  targetLabel: string;
+  resourceUrl?: string | null;
+  status: 'SUCCESS' | 'ERROR';
+  rowsSynced?: number;
+  message: string;
+  actorId: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export type OperationalReportPeriod = 'DAILY' | 'WEEKLY' | 'MONTHLY';
+
+export const OPERATIONAL_PERIOD_LABELS: Record<OperationalReportPeriod, string> = {
+  DAILY: 'Laporan Harian',
+  WEEKLY: 'Laporan Mingguan',
+  MONTHLY: 'Laporan Bulanan',
+};
+
 export type AppScreenId =
   | 'dashboard'
   | 'production_queue'
@@ -1036,6 +1319,8 @@ export type AppScreenId =
   | 'finance'
   | 'payroll_summary'
   | 'orders'
+  | 'customers'
+  | 'partners'
   | 'services'
   | 'inventory'
   | 'technicians'

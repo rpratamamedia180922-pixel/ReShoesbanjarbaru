@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
 import {
   EmptyStateCard,
   FullScreenPhotoModal,
@@ -9,7 +9,11 @@ import {
   StatusBadge,
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
-import { WorkAssignment } from '../types/models';
+import {
+  REWORK_DEFECT_LABELS,
+  ReworkDefectCategory,
+  WorkAssignment,
+} from '../types/models';
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
 export const QualityControlScreen: React.FC = () => {
@@ -17,6 +21,9 @@ export const QualityControlScreen: React.FC = () => {
   const [inspectTarget, setInspectTarget] = useState<WorkAssignment | null>(null);
   const [qcNotes, setQcNotes] = useState('');
   const [rejectReason, setRejectReason] = useState('');
+  const [defectCategory, setDefectCategory] = useState<ReworkDefectCategory>('WORKMANSHIP');
+  const [extraMaterialCostRp, setExtraMaterialCostRp] = useState(0);
+  const [extraLaborCostRp, setExtraLaborCostRp] = useState(0);
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
 
   const pendingQc = useMemo(
@@ -27,6 +34,11 @@ export const QualityControlScreen: React.FC = () => {
   const recentInspections = useMemo(
     () => [...state.qcInspections].sort((a, b) => b.createdAt - a.createdAt).slice(0, 12),
     [state.qcInspections]
+  );
+
+  const recentReworks = useMemo(
+    () => [...state.reworkRecords].sort((a, b) => b.createdAt - a.createdAt).slice(0, 9),
+    [state.reworkRecords]
   );
 
   if (!isManager) {
@@ -43,7 +55,7 @@ export const QualityControlScreen: React.FC = () => {
     <div className="space-y-6">
       <SectionHeader
         title="Antrean Quality Control (QC)"
-        subtitle="Setujui hasil kerja teknisi untuk menerbitkan upah & membuka tahap berikutnya, atau kembalikan ke Rework"
+        subtitle="Setujui hasil kerja teknisi untuk menerbitkan upah, atau kembalikan ke Rework dengan kategori defect & biaya rework"
         action={<StatusBadge label={`${pendingQc.length} Menunggu QC`} tone={pendingQc.length > 0 ? 'warning' : 'success'} />}
       />
 
@@ -57,11 +69,13 @@ export const QualityControlScreen: React.FC = () => {
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {pendingQc.map((asg) => {
             const photos = state.workPhotos.filter((p) => p.assignmentId === asg.id);
+            const shoe = state.shoes.find((s) => s.id === asg.shoeId);
             return (
               <ReShoesCard key={asg.id} className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {shoe?.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
                       <span className="font-mono-num text-sm font-extrabold">{asg.shoeCode}</span>
                       <StatusBadge label={asg.stageName} tone="warning" />
                     </div>
@@ -109,6 +123,9 @@ export const QualityControlScreen: React.FC = () => {
                       setInspectTarget(asg);
                       setQcNotes('');
                       setRejectReason('');
+                      setDefectCategory('WORKMANSHIP');
+                      setExtraMaterialCostRp(0);
+                      setExtraLaborCostRp(0);
                     }}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
                   >
@@ -119,6 +136,32 @@ export const QualityControlScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
+        </div>
+      )}
+
+      {/* Rework Defect Analytics Summary */}
+      {recentReworks.length > 0 && (
+        <div className="space-y-3">
+          <SectionHeader
+            title="Catatan Rework & Defect QC"
+            subtitle="Klasifikasi penyebab rework dan tambahan biaya bahan/tenaga"
+          />
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {recentReworks.map((rw) => (
+              <ReShoesCard key={rw.id} className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-num text-xs font-extrabold">{rw.shoeCode}</span>
+                  <StatusBadge label={REWORK_DEFECT_LABELS[rw.defectCategory]} tone="error" />
+                </div>
+                <div className="text-xs font-semibold">{rw.originalServiceName} • {rw.originalTechnicianName || '-'}</div>
+                <div className="text-[11px] text-[var(--text-secondary)]">{rw.reworkReason}</div>
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>Tambahan Bahan: {formatRupiah(rw.additionalMaterialCostRp)}</span>
+                  <span>Upah: {formatRupiah(rw.additionalLaborCostRp)}</span>
+                </div>
+              </ReShoesCard>
+            ))}
+          </div>
         </div>
       )}
 
@@ -174,17 +217,57 @@ export const QualityControlScreen: React.FC = () => {
               />
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-bold text-[var(--error)]">
-                Alasan Penolakan / Instruksi Rework (Jika Ditolak)
-              </label>
-              <textarea
-                rows={2}
-                value={rejectReason}
-                onChange={(e) => setRejectReason(e.target.value)}
-                placeholder="Isi alasan spesifik bila hasil harus diperbaiki..."
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs outline-none focus:border-[var(--error)]"
-              />
+            <div className="space-y-2.5 rounded-xl border border-[var(--error)]/35 bg-[var(--error-bg)]/40 p-3">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--error)]">
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Jika Ditolak / Dikembalikan ke Rework:</span>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-bold">Kategori Defect Rework</label>
+                <select
+                  value={defectCategory}
+                  onChange={(e) => setDefectCategory(e.target.value as ReworkDefectCategory)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                >
+                  {(Object.keys(REWORK_DEFECT_LABELS) as ReworkDefectCategory[]).map((cat) => (
+                    <option key={cat} value={cat}>
+                      {REWORK_DEFECT_LABELS[cat]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Tambahan Bahan (Rp)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={extraMaterialCostRp}
+                    onChange={(e) => setExtraMaterialCostRp(Number(e.target.value) || 0)}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Tambahan Upah (Rp)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={extraLaborCostRp}
+                    onChange={(e) => setExtraLaborCostRp(Number(e.target.value) || 0)}
+                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-bold">Alasan Penolakan / Instruksi Rework</label>
+                <textarea
+                  rows={2}
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  placeholder="Isi alasan spesifik bila hasil harus diperbaiki..."
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5 text-xs outline-none focus:border-[var(--error)]"
+                />
+              </div>
             </div>
 
             <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
@@ -196,6 +279,9 @@ export const QualityControlScreen: React.FC = () => {
                     approved: false,
                     notes: qcNotes,
                     rejectionReason: rejectReason || 'Perlu perbaikan detail QC.',
+                    defectCategory,
+                    additionalMaterialCostRp: extraMaterialCostRp,
+                    additionalLaborCostRp: extraLaborCostRp,
                   });
                   setInspectTarget(null);
                 }}
