@@ -8,6 +8,7 @@ import { createDefaultOwnerTarget } from '../src/data/masterData.ts';
 import { buildFinancialCharts, computeFullAnalytics } from '../src/domain/financialEngine.ts';
 import { computeOperationalIntelligence } from '../src/domain/operationalEngine.ts';
 import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts';
+import { formatLiveCountdown } from '../src/utils/formatters.ts';
 
 const SAMPLE_PHOTO =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -405,3 +406,108 @@ test('ADDENDUM 4: PostgreSQL Migration 005 idempotency and multi-workshop RLS on
     await db.close();
   }
 });
+
+test('ADDENDUM 5: Day-based deadlines (Hari) and multi-service (2+ layanan) per shoe pair sequential workflow', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const baseNow = new Date(2026, 5, 10, 10, 0, 0).getTime();
+    const multiShoe: NewShoeInput = {
+      brand: 'New Balance',
+      model: '550',
+      color: 'White/Green',
+      material: 'Leather',
+      serviceCode: 'DEEP_CLEAN',
+      initialConditionNotes: 'Kotor + sol lepas',
+      serviceCatalogCode: 'DEEP_CLEAN_STD',
+      catalogDisplayName: 'Deep Cleaning Standard',
+      financialCategory: 'DEEP_CLEANING',
+      posPriceRp: 195_000,
+      directMaterialCostRp: 35_000,
+      inventoryUsageQty: 0,
+      services: [
+        {
+          serviceCatalogCode: 'DEEP_CLEAN_STD',
+          catalogDisplayName: 'Deep Cleaning Standard',
+          serviceCode: 'DEEP_CLEAN',
+          financialCategory: 'DEEP_CLEANING',
+          posPriceRp: 75_000,
+          directMaterialCostRp: 15_000,
+        },
+        {
+          serviceCatalogCode: 'REGLUE_TOTAL',
+          catalogDisplayName: 'Reglue Total',
+          serviceCode: 'REGLUE',
+          financialCategory: 'REPAIR_STRUCTURAL',
+          posPriceRp: 120_000,
+          directMaterialCostRp: 20_000,
+        },
+      ],
+    };
+
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Sari Multi Layanan',
+      customerPhone: '081355667788',
+      deadlineDays: 3,
+      createdAtOverride: baseNow,
+      shoes: [multiShoe],
+      billing: makeBilling(100_000),
+    });
+
+    let snap = created.snapshot;
+    const shoe = snap.shoes.find((s) => s.orderId === created.order.id)!;
+
+    // Day-based deadline checks
+    assert.equal(shoe.deadlineMillis, baseNow + 3 * 86_400_000);
+    assert.equal(formatLiveCountdown(shoe.deadlineMillis, baseNow, 'ACTIVE').label, 'Sisa 3 hari');
+    assert.equal(
+      formatLiveCountdown(shoe.deadlineMillis, baseNow + 3 * 86_400_000 - 3_600_000, 'ACTIVE').label,
+      'Deadline Hari Ini'
+    );
+    assert.equal(
+      formatLiveCountdown(shoe.deadlineMillis, baseNow + 4 * 86_400_000 + 3_600_000, 'ACTIVE').label,
+      'Overdue 1 hari'
+    );
+
+    // Multi-service totals & flattened sequential stages
+    assert.equal(shoe.serviceName, 'Deep Cleaning Standard + Reglue Total');
+    assert.equal(shoe.serviceLines?.length, 2);
+    assert.equal(shoe.posPriceRp, 195_000);
+    assert.equal(shoe.directMaterialCostRp, 35_000);
+    assert.equal(created.order.totalBillRp, 195_000);
+
+    const assignments = snap.assignments
+      .filter((a) => a.shoeId === shoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.ok(assignments.length >= 4, `Expected combined stages >= 4, got ${assignments.length}`);
+    assert.deepEqual(
+      assignments.map((a) => a.stageOrder),
+      assignments.map((_, idx) => idx)
+    );
+    assert.equal(assignments[0].status, 'READY');
+    assert.ok(assignments.slice(1).every((a) => a.status === 'LOCKED'));
+
+    // Walk sequentially through every stage across both services to completion
+    for (let i = 0; i < assignments.length; i++) {
+      snap = engine.getFullSnapshot();
+      const current = snap.assignments
+        .filter((a) => a.shoeId === shoe.id)
+        .sort((a, b) => a.stageOrder - b.stageOrder)[i];
+      assert.equal(current.status, 'READY');
+      engine.claimStageTask({ actorId: 'acc_admin', assignmentId: current.id, technicianId: snap.technicians[0].id });
+      engine.startStageTask({ actorId: 'acc_admin', assignmentId: current.id });
+      const comp = completeWithPhotos(engine, 'acc_admin', current.id);
+      if (!comp.autoApproved) {
+        engine.qcDecision({ actorId: 'acc_admin', assignmentId: current.id, approved: true });
+      }
+    }
+
+    snap = engine.getFullSnapshot();
+    const doneShoe = snap.shoes.find((s) => s.id === shoe.id)!;
+    const doneOrder = snap.orders.find((o) => o.id === created.order.id)!;
+    assert.equal(doneShoe.status, 'COMPLETED');
+    assert.equal(doneOrder.status, 'COMPLETED');
+  } finally {
+    engine.close();
+  }
+});
+

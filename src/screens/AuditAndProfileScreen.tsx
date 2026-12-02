@@ -17,6 +17,7 @@ import {
 import {
   FilterChipRow,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   ResponsiveDataView,
   SectionHeader,
@@ -64,23 +65,27 @@ export const AuditAndProfileScreen: React.FC = () => {
 
   const [settingsDraft, setSettingsDraft] = useState<{
     shopName?: string;
-    maxTasks?: string;
+    maxTasks?: number;
     driveWebAppUrl?: string;
     driveRootFolderId?: string;
     googleSheetId?: string;
     slaIncludeHoldTime?: boolean;
-    deadlineWarningHours?: string;
-    deadlineCriticalHours?: string;
+    deadlineWarningDays?: number;
+    deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
   }>({});
   const shopName = settingsDraft.shopName ?? state.settings.shopName;
-  const maxTasks = settingsDraft.maxTasks ?? String(state.settings.maxActiveTasksPerTech);
+  const maxTasks = settingsDraft.maxTasks ?? state.settings.maxActiveTasksPerTech;
   const driveWebAppUrl = settingsDraft.driveWebAppUrl ?? state.settings.driveWebAppUrl ?? '';
   const driveRootFolderId = settingsDraft.driveRootFolderId ?? state.settings.driveRootFolderId ?? '';
   const googleSheetId = settingsDraft.googleSheetId ?? state.settings.googleSheetId ?? '';
   const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
-  const deadlineWarningHours = settingsDraft.deadlineWarningHours ?? String(state.settings.deadlineWarningHours ?? 24);
-  const deadlineCriticalHours = settingsDraft.deadlineCriticalHours ?? String(state.settings.deadlineCriticalHours ?? 6);
+  const deadlineWarningDays =
+    settingsDraft.deadlineWarningDays ??
+    Math.max(0.5, Math.round(((state.settings.deadlineWarningHours ?? 24) / 24) * 10) / 10);
+  const deadlineCriticalDays =
+    settingsDraft.deadlineCriticalDays ??
+    Math.max(0.25, Math.round(((state.settings.deadlineCriticalHours ?? 6) / 24) * 10) / 10);
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
@@ -119,13 +124,13 @@ export const AuditAndProfileScreen: React.FC = () => {
     e.preventDefault();
     updateSystemSettings({
       shopName: shopName.trim() || 'ReShoes Banjarbaru',
-      maxActiveTasksPerTech: Math.max(1, Math.min(10, Number(maxTasks) || 2)),
+      maxActiveTasksPerTech: Math.max(1, Math.min(10, Math.round(maxTasks) || 2)),
       driveWebAppUrl: driveWebAppUrl.trim() || null,
       driveRootFolderId: driveRootFolderId.trim() || null,
       googleSheetId: googleSheetId.trim() || null,
       slaIncludeHoldTime,
-      deadlineWarningHours: Math.max(1, Number(deadlineWarningHours) || 24),
-      deadlineCriticalHours: Math.max(1, Number(deadlineCriticalHours) || 6),
+      deadlineWarningHours: Math.max(6, Math.round((deadlineWarningDays || 1) * 24)),
+      deadlineCriticalHours: Math.max(3, Math.round((deadlineCriticalDays || 0.5) * 24)),
       wagePolicyMethod,
     });
     setSettingsDraft({});
@@ -348,13 +353,13 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
               <div>
                 <label className="mb-1 block font-semibold">Batas Maks. Tugas Aktif per Teknisi</label>
-                <input
-                  type="number"
+                <NumericInput
                   min={1}
                   max={10}
+                  emptyFallback={2}
                   value={maxTasks}
-                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, maxTasks: e.target.value }))}
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  onChange={(val) => setSettingsDraft((prev) => ({ ...prev, maxTasks: val }))}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
               <div>
@@ -389,23 +394,25 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block font-semibold">Ambang Warning (Jam)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={deadlineWarningHours}
-                    onChange={(e) => setSettingsDraft((prev) => ({ ...prev, deadlineWarningHours: e.target.value }))}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  <label className="mb-1 block font-semibold">Ambang Warning (Hari)</label>
+                  <NumericInput
+                    allowDecimal
+                    min={0.5}
+                    emptyFallback={1}
+                    value={deadlineWarningDays}
+                    onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineWarningDays: val }))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Ambang Critical (Jam)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={deadlineCriticalHours}
-                    onChange={(e) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalHours: e.target.value }))}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  <label className="mb-1 block font-semibold">Ambang Critical (Hari)</label>
+                  <NumericInput
+                    allowDecimal
+                    min={0.25}
+                    emptyFallback={0.5}
+                    value={deadlineCriticalDays}
+                    onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalDays: val }))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                   />
                 </div>
                 <div>

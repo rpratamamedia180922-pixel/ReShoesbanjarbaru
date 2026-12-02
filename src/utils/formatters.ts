@@ -140,22 +140,18 @@ export function formatLiveCountdown(
   if (isCompleted) {
     return { label: 'Selesai', urgency: 'NORMAL', diffMillis: 0 };
   }
+  const DAY_MS = 86_400_000;
   const diff = deadlineMillis - nowMillis;
-  const abs = Math.abs(diff);
-  const totalMinutes = Math.floor(abs / 60_000);
-  const days = Math.floor(totalMinutes / (60 * 24));
-  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
-  const mins = totalMinutes % 60;
-
-  const formatParts = () => {
-    if (days > 0) return `${days} hari ${hours} jam`;
-    if (hours > 0) return `${hours} jam ${mins} mnt`;
-    return `${Math.max(1, mins)} mnt`;
-  };
+  const nowDate = new Date(nowMillis);
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const dlDate = new Date(deadlineMillis);
+  const startOfDl = new Date(dlDate.getFullYear(), dlDate.getMonth(), dlDate.getDate()).getTime();
+  const calendarDaysDiff = Math.round((startOfDl - startOfToday) / DAY_MS);
 
   if (diff < 0) {
+    const overdueDays = Math.abs(calendarDaysDiff);
     return {
-      label: `Overdue ${formatParts()}`,
+      label: overdueDays >= 1 ? `Overdue ${overdueDays} hari` : 'Overdue Hari Ini',
       urgency: 'OVERDUE',
       diffMillis: diff,
     };
@@ -165,8 +161,13 @@ export function formatLiveCountdown(
   const urgency: DeadlineUrgency =
     remainingHours <= criticalHours ? 'CRITICAL' : remainingHours <= warningHours ? 'WARNING' : 'NORMAL';
 
+  const label =
+    calendarDaysDiff >= 1
+      ? `Sisa ${calendarDaysDiff} hari`
+      : 'Deadline Hari Ini';
+
   return {
-    label: `Sisa ${formatParts()}`,
+    label,
     urgency,
     diffMillis: diff,
   };
@@ -386,7 +387,7 @@ export function buildPlainTextReceipt(
     lines.push(`Kasir/Adm : ${cashierName}`);
   }
   if (settings.showDeadlineEstimate && order.deadlineMillis > 0) {
-    lines.push(`Est. Jadi : ${formatDateTime(order.deadlineMillis)}`);
+    lines.push(`Est. Jadi : ${formatDate(order.deadlineMillis)}`);
   }
   lines.push(divider);
   lines.push('ITEM LAYANAN:');
@@ -396,8 +397,15 @@ export function buildPlainTextReceipt(
     shoes.forEach((s) => {
       const qLabel = s.queueCode ? `[${s.queueCode}] ` : '';
       lines.push(`${qLabel}${s.shoeCode} • ${s.brand}${s.model ? ` ${s.model}` : ''}`);
-      lines.push(`  ${s.serviceName}`);
-      lines.push(`  Harga: ${formatRupiah(s.posPriceRp)}`);
+      if (s.serviceLines && s.serviceLines.length > 1) {
+        s.serviceLines.forEach((line, lIdx) => {
+          lines.push(`  ${lIdx + 1}. ${line.catalogDisplayName}: ${formatRupiah(line.posPriceRp)}`);
+        });
+        lines.push(`  Total Pasang: ${formatRupiah(s.posPriceRp)}`);
+      } else {
+        lines.push(`  ${s.serviceName}`);
+        lines.push(`  Harga: ${formatRupiah(s.posPriceRp)}`);
+      }
     });
   }
   lines.push(divider);

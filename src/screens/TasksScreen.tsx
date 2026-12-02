@@ -17,6 +17,7 @@ import {
   FullScreenPhotoModal,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
@@ -500,13 +501,13 @@ export const TasksScreen: React.FC = () => {
               placeholder="Tuliskan alasan permohonan hold..."
               className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs"
             />
-            <input
-              type="number"
+            <NumericInput
               min={15}
               max={10080}
+              emptyFallback={60}
               value={holdMinutes}
-              onChange={(e) => setHoldMinutes(Number(e.target.value) || 60)}
-              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+              onChange={setHoldMinutes}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
             />
             <div className="flex justify-end gap-2">
               <button
@@ -551,13 +552,13 @@ export const TasksScreen: React.FC = () => {
                   ))}
               </select>
               <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="number"
+                <NumericInput
                   min={0.1}
-                  step="0.1"
+                  allowDecimal
+                  emptyFallback={1}
                   value={usageQty}
-                  onChange={(e) => setUsageQty(Number(e.target.value) || 1)}
-                  className="font-mono-num rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  onChange={setUsageQty}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
                 />
                 <select
                   value={usageStatus}

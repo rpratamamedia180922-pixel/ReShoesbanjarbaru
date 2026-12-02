@@ -191,12 +191,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       )}
 
       <div className="relative z-10 flex min-h-screen">
-        <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)]/95 backdrop-blur-md lg:flex">
-          <div className="flex items-center gap-3 border-b border-[var(--border-default)] px-4 py-4">
+        <aside className="no-print hidden w-60 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)]/95 backdrop-blur-md lg:flex">
+          <div className="flex items-center gap-2.5 border-b border-[var(--border-default)] px-3.5 py-3">
             <img
               src="/images/reshoes-logo.png"
               alt="ReShoes Banjarbaru Logo"
-              className="h-10 w-10 rounded-xl border border-[var(--border-default)] bg-[#101C28] object-cover"
+              className="h-9 w-9 rounded-xl border border-[var(--border-default)] bg-[#101C28] object-cover"
             />
             <div className="min-w-0">
               <div className="truncate text-sm font-extrabold tracking-tight text-[var(--brand-gold)]">
@@ -208,7 +208,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
           </div>
 
-          <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+          <div className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3">
             <div>
               <div className="mb-1.5 px-3 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                 Operasional Produksi
@@ -318,19 +318,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         )}
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-[var(--border-default)] bg-[var(--surface-primary)]/90 px-4 py-3 backdrop-blur-md lg:px-6">
-            <div className="flex items-center gap-3">
+          <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[var(--border-default)] bg-[var(--surface-primary)]/92 px-3 py-2 backdrop-blur-md sm:px-4 sm:py-2.5 lg:px-6">
+            <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
                 onClick={() => setMobileDrawerOpen(true)}
-                className="rounded-xl border border-[var(--border-default)] p-2 text-[var(--text-secondary)] lg:hidden"
+                className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border border-[var(--border-default)] p-1.5 text-[var(--text-secondary)] lg:hidden"
                 aria-label="Buka menu"
               >
                 <Menu className="h-4 w-4" />
               </button>
-              <div className="flex items-center gap-2 lg:hidden">
-                <Briefcase className="h-4 w-4 text-[var(--brand-gold)]" />
-                <span className="text-sm font-extrabold">ReShoes Banjarbaru</span>
+              <div className="flex min-w-0 items-center gap-1.5 lg:hidden">
+                <Briefcase className="h-4 w-4 shrink-0 text-[var(--brand-gold)]" />
+                <span className="truncate text-xs font-extrabold sm:text-sm">ReShoes Banjarbaru</span>
               </div>
               <div className="hidden items-center gap-2 lg:flex">
                 <span className="text-xs font-semibold text-[var(--text-muted)]">Workshop:</span>
@@ -474,11 +474,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
           </header>
 
-          <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-24 pt-5 sm:px-6 lg:pb-10">
+          <main className="mx-auto w-full max-w-7xl flex-1 px-2.5 pb-20 pt-3 sm:px-4 sm:pt-4 lg:px-6 lg:pb-8 lg:pt-5">
             {children}
           </main>
 
-          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)]/95 py-1.5 backdrop-blur-sm lg:hidden">
+          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)]/95 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] backdrop-blur-sm lg:hidden">
             {primaryBottomTabs.map((tab) => {
               const active = currentScreen === tab.id;
               return (
@@ -486,7 +486,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   key={tab.id}
                   type="button"
                   onClick={() => navigate(tab.id)}
-                  className={`relative flex flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-semibold ${
+                  className={`relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-semibold ${
                     active ? 'text-[var(--primary)]' : 'text-[var(--text-muted)]'
                   }`}
                 >
@@ -498,7 +498,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                       </span>
                     )}
                   </div>
-                  <span className="truncate">{tab.label}</span>
+                  <span className="max-w-full truncate">{tab.label}</span>
                 </button>
               );
             })}

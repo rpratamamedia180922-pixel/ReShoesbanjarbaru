@@ -3,6 +3,7 @@ import { Edit3, Layers, Package, Plus, Trash2 } from 'lucide-react';
 import {
   FilterChipRow,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -352,26 +353,26 @@ export const ServicesAndCatalogScreen: React.FC = () => {
               </div>
               <div>
                 <label className="mb-1 block font-bold">Harga POS (Rp)</label>
-                <input
-                  type="number"
+                <NumericInput
                   min={0}
+                  emptyFallback={0}
                   value={editingItem.defaultPosPriceRp}
-                  onChange={(e) =>
-                    setEditingItem({ ...editingItem, defaultPosPriceRp: Number(e.target.value) || 0 })
+                  onChange={(val) =>
+                    setEditingItem({ ...editingItem, defaultPosPriceRp: val })
                   }
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
               <div>
                 <label className="mb-1 block font-bold">HPP Bahan Langsung (Rp)</label>
-                <input
-                  type="number"
+                <NumericInput
                   min={0}
+                  emptyFallback={0}
                   value={editingItem.defaultDirectMaterialCostRp}
-                  onChange={(e) =>
-                    setEditingItem({ ...editingItem, defaultDirectMaterialCostRp: Number(e.target.value) || 0 })
+                  onChange={(val) =>
+                    setEditingItem({ ...editingItem, defaultDirectMaterialCostRp: val })
                   }
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
             </div>
@@ -428,22 +429,22 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-bold">Tarif Upah (Rp)</label>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
+                      emptyFallback={0}
                       value={st.tariffRp}
-                      onChange={(e) => updateStage(idx, { tariffRp: Number(e.target.value) || 0 })}
-                      className="font-mono-num w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      onChange={(val) => updateStage(idx, { tariffRp: val })}
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-bold">Estimasi (Menit)</label>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={5}
+                      emptyFallback={15}
                       value={st.estimatedMinutes}
-                      onChange={(e) => updateStage(idx, { estimatedMinutes: Number(e.target.value) || 15 })}
-                      className="font-mono-num w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      onChange={(val) => updateStage(idx, { estimatedMinutes: val })}
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
                     />
                   </div>
                 </div>

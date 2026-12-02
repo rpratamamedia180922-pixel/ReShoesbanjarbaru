@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Edit3, Plus, Settings2, Users } from 'lucide-react';
 import {
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -111,13 +112,12 @@ export const TechniciansScreen: React.FC = () => {
               {policyMethod === 'HYBRID' && (
                 <div>
                   <label className="mb-1 block text-[11px] font-bold">Bobot Tarif Tahap (%) vs Level Teknisi</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     max={100}
                     value={hybridPct}
-                    onChange={(e) => setHybridPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                    onChange={(val) => setHybridPct(Math.max(0, Math.min(100, val)))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                   />
                   <div className="mt-1 text-[10px] text-[var(--text-muted)]">
                     Tahap {hybridPct}% + Level Teknisi {100 - hybridPct}%
@@ -132,14 +132,13 @@ export const TechniciansScreen: React.FC = () => {
                   <label className="mb-1 block text-[10px] font-bold text-[var(--text-muted)]">
                     Tarif {TECHNICIAN_LEVEL_LABELS[lvl]}
                   </label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     value={levelRates[lvl] ?? 0}
-                    onChange={(e) =>
-                      setLevelRates((prev) => ({ ...prev, [lvl]: Math.max(0, Number(e.target.value) || 0) }))
+                    onChange={(val) =>
+                      setLevelRates((prev) => ({ ...prev, [lvl]: Math.max(0, val) }))
                     }
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
                   />
                 </div>
               ))}
@@ -312,14 +311,13 @@ export const TechniciansScreen: React.FC = () => {
               </div>
               <div>
                 <label className="mb-1 block font-bold">Tarif Dasar Teknisi (Rp)</label>
-                <input
-                  type="number"
+                <NumericInput
                   min={0}
                   value={editingTech.baseWageRateRp ?? 0}
-                  onChange={(e) =>
-                    setEditingTech({ ...editingTech, baseWageRateRp: Math.max(0, Number(e.target.value) || 0) })
+                  onChange={(val) =>
+                    setEditingTech({ ...editingTech, baseWageRateRp: Math.max(0, val) })
                   }
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
             </div>
@@ -335,15 +333,15 @@ export const TechniciansScreen: React.FC = () => {
               </div>
               <div>
                 <label className="mb-1 block font-bold">Maks. Tugas Aktif</label>
-                <input
-                  type="number"
+                <NumericInput
                   min={1}
                   max={10}
+                  emptyFallback={3}
                   value={editingTech.maxActiveTasks}
-                  onChange={(e) =>
-                    setEditingTech({ ...editingTech, maxActiveTasks: Math.max(1, Number(e.target.value) || 3) })
+                  onChange={(val) =>
+                    setEditingTech({ ...editingTech, maxActiveTasks: Math.max(1, val) })
                   }
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
             </div>

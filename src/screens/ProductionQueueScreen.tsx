@@ -24,6 +24,7 @@ import {
   FullScreenPhotoModal,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
@@ -555,17 +556,17 @@ export const ProductionQueueScreen: React.FC = () => {
               >
                 {/* A. INFORMASI ORDER + B. INFORMASI ANTREAN */}
                 <div className="flex flex-col justify-between gap-4 lg:flex-row">
-                  <div className="flex gap-3.5">
+                  <div className="flex gap-2.5 sm:gap-3.5">
                     {thumbPhoto ? (
                       <button
                         type="button"
                         onClick={() => setLightbox({ url: thumbPhoto, caption: `${shoe.shoeCode} • ${shoe.brand}` })}
-                        className="h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]"
+                        className="h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] sm:h-20 sm:w-20"
                       >
                         <img src={thumbPhoto} alt={shoe.shoeCode} className="h-full w-full object-cover" />
                       </button>
                     ) : (
-                      <div className="flex h-20 w-20 shrink-0 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)]">
+                      <div className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-20 sm:w-20">
                         <Camera className="h-5 w-5" />
                         <span className="mt-1 text-[9px] font-semibold">Tanpa Foto</span>
                       </div>
@@ -1053,13 +1054,13 @@ export const ProductionQueueScreen: React.FC = () => {
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold">Estimasi Durasi Hold (Menit)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={15}
                 max={10080}
+                emptyFallback={60}
                 value={holdMinutes}
-                onChange={(e) => setHoldMinutes(Number(e.target.value) || 60)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                onChange={setHoldMinutes}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
             </div>
             <div className="flex justify-end gap-2 pt-2">
@@ -1112,13 +1113,13 @@ export const ProductionQueueScreen: React.FC = () => {
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-bold">Jumlah</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0.1}
-                    step="0.1"
+                    allowDecimal
+                    emptyFallback={1}
                     value={usageQty}
-                    onChange={(e) => setUsageQty(Number(e.target.value) || 1)}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                    onChange={setUsageQty}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
                   />
                 </div>
                 <div>

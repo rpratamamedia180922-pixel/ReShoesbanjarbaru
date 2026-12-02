@@ -5,6 +5,7 @@ import {
   FilterChipRow,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -320,13 +321,13 @@ export const WaitingListScreen: React.FC = () => {
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold">Estimasi Durasi Hold (Menit)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={15}
                 max={10080}
+                emptyFallback={60}
                 value={holdMinutes}
-                onChange={(e) => setHoldMinutes(Number(e.target.value) || 60)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                onChange={setHoldMinutes}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
             </div>
             <div className="flex justify-end gap-2 pt-2">

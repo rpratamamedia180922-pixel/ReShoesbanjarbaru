@@ -5,6 +5,7 @@ import {
   FilterChipRow,
   KpiMetricCard,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -23,8 +24,8 @@ export const InventoryScreen: React.FC = () => {
   const [tab, setTab] = useState<'STOCK' | 'REORDER' | 'PAIR_USAGE' | 'HISTORY'>('STOCK');
   const [editingSku, setEditingSku] = useState<InventoryItem | null>(null);
   const [movementModal, setMovementModal] = useState<{ item: InventoryItem; type: InventoryMovementType } | null>(null);
-  const [movQty, setMovQty] = useState('1');
-  const [movCost, setMovCost] = useState('');
+  const [movQty, setMovQty] = useState(1);
+  const [movCost, setMovCost] = useState(0);
   const [movNotes, setMovNotes] = useState('');
 
   const reorderItems = useMemo(
@@ -224,8 +225,8 @@ export const InventoryScreen: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setMovementModal({ item, type: 'STOCK_IN' });
-                        setMovQty(String(Math.max(1, item.reorderTargetQty - item.currentStock)));
-                        setMovCost(String(item.unitCostRp));
+                        setMovQty(Math.max(1, item.reorderTargetQty - item.currentStock));
+                        setMovCost(item.unitCostRp);
                         setMovNotes('');
                       }}
                       className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl bg-[#167942] px-2.5 py-1.5 text-xs font-bold text-white"
@@ -237,8 +238,8 @@ export const InventoryScreen: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setMovementModal({ item, type: 'STOCK_OUT_MANUAL' });
-                        setMovQty('1');
-                        setMovCost(String(item.unitCostRp));
+                        setMovQty(1);
+                        setMovCost(item.unitCostRp);
                         setMovNotes('');
                       }}
                       className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
@@ -276,22 +277,23 @@ export const InventoryScreen: React.FC = () => {
           <div className="space-y-3 text-xs">
             <div>
               <label className="mb-1 block font-bold">Jumlah ({movementModal.item.unit})</label>
-              <input
-                type="number"
-                min={1}
+              <NumericInput
+                min={0.1}
+                allowDecimal
+                emptyFallback={1}
                 value={movQty}
-                onChange={(e) => setMovQty(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                onChange={setMovQty}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
             </div>
             <div>
               <label className="mb-1 block font-bold">HPP Satuan (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
+                emptyFallback={0}
                 value={movCost}
-                onChange={(e) => setMovCost(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                onChange={setMovCost}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
             </div>
             <div>
@@ -307,7 +309,7 @@ export const InventoryScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                const qty = Number(movQty) || 0;
+                const qty = movQty || 0;
                 if (qty <= 0) {
                   showToast('Jumlah mutasi harus lebih dari 0.', 'warning');
                   return;
@@ -316,7 +318,7 @@ export const InventoryScreen: React.FC = () => {
                   itemId: movementModal.item.id,
                   movementType: movementModal.type,
                   quantity: qty,
-                  unitCostRp: Number(movCost) || movementModal.item.unitCostRp,
+                  unitCostRp: movCost > 0 ? movCost : movementModal.item.unitCostRp,
                   notes: movNotes,
                 });
                 setMovementModal(null);
@@ -381,38 +383,45 @@ export const InventoryScreen: React.FC = () => {
               </div>
               <div>
                 <label className="mb-1 block font-bold">Stok Awal</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
+                  allowDecimal
+                  emptyFallback={0}
                   value={editingSku.currentStock}
-                  onChange={(e) => setEditingSku({ ...editingSku, currentStock: Number(e.target.value) || 0 })}
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  onChange={(val) => setEditingSku({ ...editingSku, currentStock: val })}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
               <div>
                 <label className="mb-1 block font-bold">HPP Satuan (Rp)</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
+                  emptyFallback={0}
                   value={editingSku.unitCostRp}
-                  onChange={(e) => setEditingSku({ ...editingSku, unitCostRp: Number(e.target.value) || 0 })}
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  onChange={(val) => setEditingSku({ ...editingSku, unitCostRp: val })}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
               <div>
                 <label className="mb-1 block font-bold">Batas Reorder</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
+                  allowDecimal
+                  emptyFallback={0}
                   value={editingSku.reorderLevel}
-                  onChange={(e) => setEditingSku({ ...editingSku, reorderLevel: Number(e.target.value) || 0 })}
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  onChange={(val) => setEditingSku({ ...editingSku, reorderLevel: val })}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
               <div>
                 <label className="mb-1 block font-bold">Target Stok</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
+                  allowDecimal
+                  emptyFallback={0}
                   value={editingSku.reorderTargetQty}
-                  onChange={(e) => setEditingSku({ ...editingSku, reorderTargetQty: Number(e.target.value) || 0 })}
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  onChange={(val) => setEditingSku({ ...editingSku, reorderTargetQty: val })}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
             </div>

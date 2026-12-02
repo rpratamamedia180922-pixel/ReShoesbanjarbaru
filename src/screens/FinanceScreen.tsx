@@ -13,6 +13,7 @@ import {
   EmptyStateCard,
   KpiMetricCard,
   ModalDialog,
+  NumericInput,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -52,10 +53,10 @@ export const FinanceScreen: React.FC = () => {
 
   const [selectedMonth, setSelectedMonth] = useState(currentPeriodMonth());
   const [adjModalPayroll, setAdjModalPayroll] = useState<Payroll | null>(null);
-  const [adjAmount, setAdjAmount] = useState('');
+  const [adjAmount, setAdjAmount] = useState(0);
   const [adjReason, setAdjReason] = useState('');
   const [payModalPayroll, setPayModalPayroll] = useState<Payroll | null>(null);
-  const [payAmount, setPayAmount] = useState('');
+  const [payAmount, setPayAmount] = useState(0);
   const [payMethod, setPayMethod] = useState('Transfer Bank');
   const [payRef, setPayRef] = useState('');
   const [payReceiptUrl, setPayReceiptUrl] = useState<string | null>(null);
@@ -242,7 +243,7 @@ export const FinanceScreen: React.FC = () => {
                           type="button"
                           onClick={() => {
                             setAdjModalPayroll(pay);
-                            setAdjAmount('');
+                            setAdjAmount(0);
                             setAdjReason('');
                           }}
                           className="rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
@@ -272,7 +273,7 @@ export const FinanceScreen: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setPayModalPayroll(pay);
-                              setPayAmount(String(pay.outstandingRp));
+                              setPayAmount(pay.outstandingRp);
                               setPayMethod('Transfer Bank');
                               setPayRef('');
                               setPayReceiptUrl(null);
@@ -370,12 +371,13 @@ export const FinanceScreen: React.FC = () => {
           <div className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-bold">Nominal (Positif = Bonus, Negatif = Potongan)</label>
-              <input
-                type="number"
+              <NumericInput
+                allowNegative
+                emptyFallback={0}
                 value={adjAmount}
-                onChange={(e) => setAdjAmount(e.target.value)}
+                onChange={setAdjAmount}
                 placeholder="Contoh: 50000 atau -25000"
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
             </div>
             <div>
@@ -391,7 +393,7 @@ export const FinanceScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                const amt = Number(adjAmount);
+                const amt = adjAmount;
                 if (!amt || !adjReason.trim()) {
                   showToast('Nominal dan alasan wajib diisi.', 'warning');
                   return;
@@ -418,11 +420,12 @@ export const FinanceScreen: React.FC = () => {
           <div className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-bold">Nominal Dibayar (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
+                min={0}
+                emptyFallback={0}
                 value={payAmount}
-                onChange={(e) => setPayAmount(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold"
+                onChange={setPayAmount}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold"
               />
             </div>
             <div>
@@ -467,7 +470,7 @@ export const FinanceScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                const amt = Number(payAmount);
+                const amt = payAmount;
                 if (!amt || amt <= 0) {
                   showToast('Nominal pembayaran harus lebih dari Rp0.', 'warning');
                   return;

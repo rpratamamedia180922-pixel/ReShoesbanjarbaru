@@ -20,7 +20,7 @@ export const ReShoesCard: React.FC<{
   onClick?: () => void;
 }> = ({ children, className = '', onClick }) => {
   const base =
-    'bento-glass rounded-2xl p-4 sm:p-5 transition-all shadow-[0_6px_24px_rgba(3,9,18,0.18)]';
+    'bento-glass rounded-xl sm:rounded-2xl p-3 sm:p-4 transition-all shadow-[0_6px_24px_rgba(3,9,18,0.18)]';
   if (onClick) {
     return (
       <div
@@ -148,21 +148,21 @@ export const KpiMetricCard: React.FC<{
   icon?: React.ReactNode;
   onClick?: () => void;
 }> = ({ title, value, subtitle, accent = 'neutral', icon, onClick }) => (
-  <ReShoesCard onClick={onClick} className="flex flex-col justify-between gap-2">
-    <div className="flex items-start justify-between gap-2">
-      <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+  <ReShoesCard onClick={onClick} className="flex min-w-0 flex-col justify-between gap-1.5">
+    <div className="flex items-start justify-between gap-1.5">
+      <span className="truncate text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] sm:text-[11px]">
         {title}
       </span>
       {icon && (
-        <span className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${TONE_CLASSES[accent]}`}>
+        <span className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg sm:h-8 sm:w-8 sm:rounded-xl ${TONE_CLASSES[accent]}`}>
           {icon}
         </span>
       )}
     </div>
-    <div className="font-mono-num text-xl font-bold tracking-tight text-[var(--text-primary)] sm:text-2xl">
+    <div className="font-mono-num truncate text-base font-bold tracking-tight text-[var(--text-primary)] sm:text-xl">
       {value}
     </div>
-    {subtitle && <p className="text-xs text-[var(--text-secondary)]">{subtitle}</p>}
+    {subtitle && <p className="truncate text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
   </ReShoesCard>
 );
 
@@ -172,15 +172,15 @@ export const EmptyStateCard: React.FC<{
   subtitle: string;
   action?: React.ReactNode;
 }> = ({ icon, title, subtitle, action }) => (
-  <ReShoesCard className="flex flex-col items-center justify-center py-10 text-center">
+  <ReShoesCard className="flex flex-col items-center justify-center py-7 text-center sm:py-10">
     {icon && (
-      <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-secondary)] text-[var(--text-muted)]">
+      <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:mb-3 sm:h-12 sm:w-12 sm:rounded-2xl">
         {icon}
       </div>
     )}
     <h3 className="text-sm font-bold text-[var(--text-primary)]">{title}</h3>
     <p className="mt-1 max-w-md text-xs text-[var(--text-secondary)]">{subtitle}</p>
-    {action && <div className="mt-4">{action}</div>}
+    {action && <div className="mt-3.5">{action}</div>}
   </ReShoesCard>
 );
 
@@ -189,14 +189,111 @@ export const SectionHeader: React.FC<{
   subtitle?: string;
   action?: React.ReactNode;
 }> = ({ title, subtitle, action }) => (
-  <div className="flex flex-wrap items-end justify-between gap-2">
-    <div>
-      <h2 className="text-base font-bold tracking-tight text-[var(--text-primary)]">{title}</h2>
-      {subtitle && <p className="text-xs text-[var(--text-secondary)]">{subtitle}</p>}
+  <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="min-w-0">
+      <h2 className="text-sm font-bold tracking-tight text-[var(--text-primary)] sm:text-base">{title}</h2>
+      {subtitle && <p className="mt-0.5 text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
     </div>
-    {action}
+    {action && <div className="shrink-0">{action}</div>}
   </div>
 );
+
+export const NumericInput: React.FC<{
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  allowDecimal?: boolean;
+  allowNegative?: boolean;
+  emptyFallback?: number;
+  placeholder?: string;
+  className?: string;
+  required?: boolean;
+  disabled?: boolean;
+  id?: string;
+  'aria-label'?: string;
+}> = ({
+  value,
+  onChange,
+  min = 0,
+  max,
+  allowDecimal = false,
+  allowNegative = false,
+  emptyFallback,
+  placeholder = '0',
+  className = '',
+  required,
+  disabled,
+  id,
+  'aria-label': ariaLabel,
+}) => {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => (Number.isFinite(value) ? String(value) : ''));
+
+  const externalStr = Number.isFinite(value) ? String(value) : '';
+  const displayValue = focused ? draft : externalStr;
+
+  const sanitize = (raw: string): string => {
+    const isNeg = allowNegative && raw.trimStart().startsWith('-');
+    const unsigned = raw.replace(/-/g, '');
+    let cleaned: string;
+    if (allowDecimal) {
+      const normalized = unsigned.replace(',', '.').replace(/[^0-9.]/g, '');
+      const parts = normalized.split('.');
+      cleaned = parts.length > 2 ? `${parts[0]}.${parts.slice(1).join('')}` : normalized;
+    } else {
+      cleaned = unsigned.replace(/\D+/g, '');
+    }
+    return isNeg ? `-${cleaned}` : cleaned;
+  };
+
+  return (
+    <input
+      id={id}
+      type="text"
+      inputMode={allowDecimal || allowNegative ? 'text' : 'numeric'}
+      value={displayValue}
+      placeholder={placeholder}
+      required={required}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(value === 0 ? '' : externalStr);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => {
+        const clean = sanitize(e.target.value);
+        setDraft(clean);
+        if (clean === '' || clean === '.' || clean === '-' || clean === '-.') {
+          if ((allowNegative || min <= 0) && emptyFallback === undefined) {
+            onChange(0);
+          }
+          return;
+        }
+        const num = Number(clean);
+        if (Number.isFinite(num)) {
+          onChange(num);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const fallback = emptyFallback ?? (allowNegative ? 0 : min);
+        if (draft.trim() === '' || draft === '.' || draft === '-' || draft === '-.') {
+          onChange(fallback);
+          return;
+        }
+        let num = Number(draft);
+        if (!Number.isFinite(num)) num = fallback;
+        if (!allowNegative && min !== undefined) num = Math.max(min, num);
+        if (allowNegative && min !== undefined && min < 0) num = Math.max(min, num);
+        if (max !== undefined) num = Math.min(max, num);
+        onChange(num);
+      }}
+      className={`font-mono-num ${className}`}
+    />
+  );
+};
 
 export function FilterChipRow<T extends string>({
   options,
@@ -208,7 +305,7 @@ export function FilterChipRow<T extends string>({
   onSelect: (val: T) => void;
 }) {
   return (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex flex-wrap gap-1.5">
       {options.map((opt) => {
         const active = opt.value === selected;
         return (
@@ -216,7 +313,7 @@ export function FilterChipRow<T extends string>({
             key={opt.value}
             type="button"
             onClick={() => onSelect(opt.value)}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors sm:rounded-xl sm:px-3 sm:py-1.5 sm:text-xs ${
               active
                 ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
                 : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
@@ -224,7 +321,7 @@ export function FilterChipRow<T extends string>({
           >
             <span>{opt.label}</span>
             {opt.count !== undefined && (
-              <span className={`font-mono-num text-[11px] ${active ? 'opacity-85' : 'text-[var(--text-muted)]'}`}>
+              <span className={`font-mono-num text-[10px] sm:text-[11px] ${active ? 'opacity-85' : 'text-[var(--text-muted)]'}`}>
                 {opt.count}
               </span>
             )}
@@ -255,12 +352,17 @@ export function ResponsiveDataView<T>({
   emptyState: React.ReactNode;
   defaultMode?: 'table' | 'cards';
 }) {
-  const [mode, setMode] = React.useState<'table' | 'cards'>(defaultMode);
+  const [mode, setMode] = React.useState<'table' | 'cards'>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      return 'cards';
+    }
+    return defaultMode;
+  });
 
   if (data.length === 0) return <>{emptyState}</>;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5">
       <div className="flex justify-end">
         <div className="inline-flex rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-0.5">
           <button
@@ -291,14 +393,14 @@ export function ResponsiveDataView<T>({
       </div>
 
       {mode === 'table' ? (
-        <div className="overflow-x-auto rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
+        <div className="overflow-x-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] sm:rounded-2xl">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)]">
                 {columns.map((col) => (
                   <th
                     key={col.key}
-                    className={`whitespace-nowrap px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] ${
+                    className={`whitespace-nowrap px-2.5 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] sm:px-3.5 sm:py-2.5 sm:text-[11px] ${
                       col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                     }`}
                   >
@@ -313,7 +415,7 @@ export function ResponsiveDataView<T>({
                   {columns.map((col) => (
                     <td
                       key={col.key}
-                      className={`px-4 py-3 align-middle ${
+                      className={`px-2.5 py-2 align-middle sm:px-3.5 sm:py-2.5 ${
                         col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                       }`}
                     >
@@ -326,7 +428,7 @@ export function ResponsiveDataView<T>({
           </table>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
           {data.map((row, idx) => (
             <React.Fragment key={idx}>{renderMobileCard(row)}</React.Fragment>
           ))}
@@ -346,25 +448,25 @@ export const ModalDialog: React.FC<{
 }> = ({ open, onClose, title, subtitle, maxWidthClass = 'max-w-xl', children }) => {
   if (!open) return null;
   return (
-    <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+    <div className="no-print fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-1.5 backdrop-blur-xs sm:items-center sm:p-4">
       <div
-        className={`flex max-h-[90vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl`}
+        className={`flex max-h-[92dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-default)] px-5 py-4">
-          <div>
-            <h3 className="text-base font-bold text-[var(--text-primary)]">{title}</h3>
-            {subtitle && <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{subtitle}</p>}
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] px-3.5 py-2.5 sm:px-5 sm:py-3.5">
+          <div className="min-w-0">
+            <h3 className="truncate text-sm font-bold text-[var(--text-primary)] sm:text-base">{title}</h3>
+            {subtitle && <p className="mt-0.5 text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]"
+            className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-xl p-1 text-[var(--text-muted)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]"
             aria-label="Tutup dialog"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4 sm:h-5 sm:w-5" />
           </button>
         </div>
-        <div className="overflow-y-auto p-5">{children}</div>
+        <div className="overflow-y-auto p-3.5 sm:p-5">{children}</div>
       </div>
     </div>
   );

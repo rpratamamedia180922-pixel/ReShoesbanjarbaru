@@ -549,9 +549,10 @@ export function computeOperationalIntelligence(params: {
     diagnosticParts.join(' ') ||
     'Alur pengerjaan dan inspeksi QC berjalan seimbang tanpa bottleneck atau lonjakan rework yang signifikan.';
 
+  const criticalDays = Math.max(1, Math.round(criticalHours / 24));
   const predictive =
     activeCriticalCount + activeOverdueCount > 0
-      ? `Terdapat ${activeOverdueCount} pasang overdue dan ${activeCriticalCount} pasang masuk zona kritis (<${criticalHours} jam). Tanpa realokasi teknisi atau percepatan QC, risiko keterlambatan serah terima akan meningkat dalam 24 jam ke depan.`
+      ? `Terdapat ${activeOverdueCount} pasang overdue dan ${activeCriticalCount} pasang masuk zona kritis (<${criticalDays} hari). Tanpa realokasi teknisi atau percepatan QC, risiko keterlambatan serah terima akan meningkat dalam 1 hari ke depan.`
       : `Dengan kecepatan proses rata-rata ${avgProcessingMinutes ?? 0} menit/tahap dan beban WIP ${activeShoes.length} pasang, kapasitas workshop diproyeksikan mampu menjaga SLA di atas 90%.`;
 
   const prescriptive: string[] = [];

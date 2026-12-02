@@ -23,6 +23,7 @@ import {
   KpiMetricCard,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -42,7 +43,30 @@ import {
   Technician,
   WorkAssignment,
 } from '../types/models';
-import { formatDateInput, formatDateTime, formatDateTimeInput, formatRupiah, parseDateTimeInput } from '../utils/formatters';
+import { formatDate, formatDateInput, formatDateTime, formatRupiah } from '../utils/formatters';
+
+const DAY_MS = 86_400_000;
+
+function computeDeadlineMillisFromDays(days: number, baseMillis = Date.now()): number {
+  const safeDays = Math.max(1, Math.round(days || 1));
+  const target = new Date(baseMillis + safeDays * DAY_MS);
+  target.setHours(20, 0, 0, 0);
+  return target.getTime();
+}
+
+function parseDeadlineDateInput(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return computeDeadlineMillisFromDays(2);
+  return new Date(y, m - 1, d, 20, 0, 0, 0).getTime();
+}
+
+function diffDaysFromNow(targetMillis: number, nowMillis = Date.now()): number {
+  const nowD = new Date(nowMillis);
+  const startToday = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+  const targetD = new Date(targetMillis);
+  const startTarget = new Date(targetD.getFullYear(), targetD.getMonth(), targetD.getDate()).getTime();
+  return Math.max(1, Math.round((startTarget - startToday) / DAY_MS));
+}
 
 type ControlTab = 'BUFFING' | 'BONDING' | 'ASSEMBLING' | 'QC' | 'ALL_ORDERS';
 type SubSection = 'QUEUE' | 'TECHNICIANS' | 'AUDIT';
@@ -76,7 +100,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
   // Supervisor Modals
   const [overrideTarget, setOverrideTarget] = useState<WorkAssignment | null>(null);
-  const [overridePosInput, setOverridePosInput] = useState<string>('1');
+  const [overridePosVal, setOverridePosVal] = useState<number>(1);
   const [overrideReason, setOverrideReason] = useState<string>('');
 
   const [holdTarget, setHoldTarget] = useState<Shoe | null>(null);
@@ -95,7 +119,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
   const [qcExtraLaborRp, setQcExtraLaborRp] = useState(0);
 
   const [deadlineTarget, setDeadlineTarget] = useState<Shoe | null>(null);
-  const [deadlineInputVal, setDeadlineInputVal] = useState('');
+  const [deadlineDateVal, setDeadlineDateVal] = useState('');
+  const [deadlineDaysVal, setDeadlineDaysVal] = useState(2);
   const [deadlineReason, setDeadlineReason] = useState('');
   const [holdReviewNote, setHoldReviewNote] = useState<Record<string, string>>({});
 
@@ -268,7 +293,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
     try {
       const res = await supervisorOverrideQueue({
         assignmentId: overrideTarget.id,
-        newQueueNumber: Math.max(1, Number(overridePosInput) || 1),
+        newQueueNumber: Math.max(1, overridePosVal || 1),
         reason: overrideReason,
       });
       if (res.ok) {
@@ -660,7 +685,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
                             {shoe.brand} {shoe.model || ''} ({shoe.color || '-'}) · {shoe.partnerName || shoe.customerName}
                           </div>
                           <div className="text-[11px] text-[var(--text-muted)]">
-                            Masuk: {formatDateTime(shoe.createdAt)} · Deadline: {formatDateTime(shoe.deadlineMillis)}
+                            Masuk: {formatDateTime(shoe.createdAt)} · Tenggat: {formatDate(shoe.deadlineMillis)}
                             {shoe.holdReason ? ` · Alasan Hold: ${shoe.holdReason}` : ''}
                           </div>
                         </div>
@@ -682,13 +707,14 @@ export const ProductionControlCenterScreen: React.FC = () => {
                               type="button"
                               onClick={() => {
                                 setDeadlineTarget(shoe);
-                                setDeadlineInputVal(formatDateTimeInput(shoe.deadlineMillis));
+                                setDeadlineDateVal(formatDateInput(shoe.deadlineMillis));
+                                setDeadlineDaysVal(diffDaysFromNow(shoe.deadlineMillis));
                                 setDeadlineReason('');
                               }}
                               className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
                             >
                               <Clock className="h-3.5 w-3.5 text-[var(--warning)]" />
-                              Edit Deadline
+                              Edit Tenggat
                             </button>
                           )}
 
@@ -697,7 +723,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
                               type="button"
                               onClick={() => {
                                 setOverrideTarget(focalTask);
-                                setOverridePosInput(String(focalTask.queueNumber ?? 1));
+                                setOverridePosVal(focalTask.queueNumber ?? 1);
                                 setOverrideReason('');
                               }}
                               className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
@@ -820,7 +846,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
                           type="button"
                           onClick={() => {
                             setOverrideTarget(asg);
-                            setOverridePosInput(String(asg.queueNumber ?? 1));
+                            setOverridePosVal(asg.queueNumber ?? 1);
                             setOverrideReason('');
                           }}
                           className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
@@ -1033,12 +1059,12 @@ export const ProductionControlCenterScreen: React.FC = () => {
           <form onSubmit={(e) => void handleOverrideSubmit(e)} className="space-y-4">
             <div>
               <label className="mb-1 block text-xs font-bold">Urutan Antrean Baru (#)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={1}
+                emptyFallback={1}
                 required
-                value={overridePosInput}
-                onChange={(e) => setOverridePosInput(e.target.value)}
+                value={overridePosVal}
+                onChange={setOverridePosVal}
                 className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               />
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
@@ -1234,22 +1260,20 @@ export const ProductionControlCenterScreen: React.FC = () => {
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold">Tambahan Bahan (Rp)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     value={qcExtraMaterialRp}
-                    onChange={(e) => setQcExtraMaterialRp(Number(e.target.value) || 0)}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                    onChange={setQcExtraMaterialRp}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold">Tambahan Upah (Rp)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     value={qcExtraLaborRp}
-                    onChange={(e) => setQcExtraLaborRp(Number(e.target.value) || 0)}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                    onChange={setQcExtraLaborRp}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
                   />
                 </div>
               </div>
@@ -1328,24 +1352,45 @@ export const ProductionControlCenterScreen: React.FC = () => {
         )}
       </ModalDialog>
 
-      {/* MODAL: Edit Deadline Pasang */}
+      {/* MODAL: Edit Deadline Pasang (Day-Based) */}
       <ModalDialog
         open={Boolean(deadlineTarget)}
         onClose={() => setDeadlineTarget(null)}
-        title={`Edit Deadline • ${deadlineTarget?.queueCode || deadlineTarget?.shoeCode || ''}`}
-        subtitle="Perubahan deadline tersimpan di audit produksi & memperbarui countdown live."
+        title={`Edit Tenggat • ${deadlineTarget?.queueCode || deadlineTarget?.shoeCode || ''}`}
+        subtitle="Atur tenggat per hari atau tanggal target. Tersimpan otomatis ke audit produksi."
         maxWidthClass="max-w-sm"
       >
         {deadlineTarget && (
           <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-xs font-bold">Deadline Baru</label>
-              <input
-                type="datetime-local"
-                value={deadlineInputVal}
-                onChange={(e) => setDeadlineInputVal(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-              />
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-xs font-bold">Tenggat (Hari)</label>
+                <NumericInput
+                  min={1}
+                  max={365}
+                  emptyFallback={1}
+                  value={deadlineDaysVal}
+                  onChange={(days) => {
+                    const safeD = Math.max(1, Math.round(days || 1));
+                    setDeadlineDaysVal(days);
+                    setDeadlineDateVal(formatDateInput(computeDeadlineMillisFromDays(safeD)));
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold">Tanggal Target</label>
+                <input
+                  type="date"
+                  value={deadlineDateVal}
+                  onChange={(e) => {
+                    setDeadlineDateVal(e.target.value);
+                    const parsed = parseDeadlineDateInput(e.target.value);
+                    setDeadlineDaysVal(diffDaysFromNow(parsed));
+                  }}
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold">Alasan Perubahan</label>
@@ -1362,14 +1407,14 @@ export const ProductionControlCenterScreen: React.FC = () => {
               onClick={async () => {
                 const res = await updateShoeDeadline({
                   shoeId: deadlineTarget.id,
-                  deadlineMillis: parseDateTimeInput(deadlineInputVal),
-                  reason: deadlineReason.trim() || 'Penyesuaian deadline supervisor',
+                  deadlineMillis: parseDeadlineDateInput(deadlineDateVal),
+                  reason: deadlineReason.trim() || 'Penyesuaian tenggat hari supervisor',
                 });
                 if (res.ok) setDeadlineTarget(null);
               }}
-              className="w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
+              className="min-h-[40px] w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
             >
-              Simpan Deadline Baru
+              Simpan Tenggat Baru
             </button>
           </div>
         )}

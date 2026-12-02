@@ -317,7 +317,8 @@ interface ReShoesContextValue {
     customerName: string;
     customerPhone?: string;
     notes?: string;
-    deadlineHours: number;
+    deadlineHours?: number;
+    deadlineDays?: number;
     shoes: NewShoeInput[];
     billing: PosOrderBillingInput;
     initialPhotos?: Array<{

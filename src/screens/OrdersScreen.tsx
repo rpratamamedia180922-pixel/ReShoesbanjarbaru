@@ -23,6 +23,7 @@ import {
   FullScreenPhotoModal,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -52,6 +53,7 @@ import {
   SERVICE_CODE_LABELS,
   ServiceCode,
   Shoe,
+  ShoeServiceLine,
 } from '../types/models';
 import {
   buildPlainTextReceipt,
@@ -59,11 +61,11 @@ import {
   buildWaMeUrl,
   compressImageFileToDataUrl,
   formatDate,
+  formatDateInput,
   formatDateTime,
-  formatDateTimeInput,
   formatRupiah,
+  generateId,
   normalizePhoneNumber,
-  parseDateTimeInput,
   resolveInventoryItemIdForShoe,
 } from '../utils/formatters';
 
@@ -76,6 +78,29 @@ interface DraftPhoto {
   targetShoeIndex: number;
 }
 
+const DAY_MS = 86_400_000;
+
+function computeDeadlineMillisFromDays(days: number, baseMillis = Date.now()): number {
+  const safeDays = Math.max(1, Math.round(days || 1));
+  const target = new Date(baseMillis + safeDays * DAY_MS);
+  target.setHours(20, 0, 0, 0);
+  return target.getTime();
+}
+
+function parseDeadlineDateInput(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return computeDeadlineMillisFromDays(2);
+  return new Date(y, m - 1, d, 20, 0, 0, 0).getTime();
+}
+
+function diffDaysFromNow(targetMillis: number, nowMillis = Date.now()): number {
+  const nowD = new Date(nowMillis);
+  const startToday = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+  const targetD = new Date(targetMillis);
+  const startTarget = new Date(targetD.getFullYear(), targetD.getMonth(), targetD.getDate()).getTime();
+  return Math.max(1, Math.round((startTarget - startToday) / DAY_MS));
+}
+
 function resolveCatalogPriceForPartner(
   item: MasterServiceItem,
   entityType: OrderEntityType,
@@ -86,6 +111,44 @@ function resolveCatalogPriceForPartner(
     (r) => r.catalogCode && r.catalogCode === item.catalogCode
   );
   return exactRule ? exactRule.partnerPriceRp : item.defaultPosPriceRp;
+}
+
+function makeServiceLineFromCatalog(
+  item: MasterServiceItem,
+  entityType: OrderEntityType,
+  partner?: Partner | null
+): ShoeServiceLine {
+  return {
+    id: generateId('svc'),
+    serviceCatalogCode: item.catalogCode,
+    catalogDisplayName: item.displayName,
+    serviceCode: item.workshopServiceCode,
+    financialCategory: item.financialCategory,
+    posPriceRp: resolveCatalogPriceForPartner(item, entityType, partner),
+    directMaterialCostRp: item.defaultDirectMaterialCostRp,
+    linkedInventoryItemId: item.linkedInventoryItemId ?? null,
+    inventoryUsageQty: item.inventoryUsageQty || (item.linkedInventoryItemId ? 1 : 0),
+  };
+}
+
+function syncShoeWithServices(shoe: NewShoeInput, services: ShoeServiceLine[]): NewShoeInput {
+  const safeServices = services.length > 0 ? services : [];
+  const primary = safeServices[0];
+  if (!primary) return { ...shoe, services: [] };
+  const totalPos = safeServices.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+  const totalHpp = safeServices.reduce((sum, s) => sum + Math.max(0, s.directMaterialCostRp), 0);
+  return {
+    ...shoe,
+    serviceCatalogCode: primary.serviceCatalogCode,
+    catalogDisplayName: safeServices.map((s) => s.catalogDisplayName).join(' + '),
+    serviceCode: primary.serviceCode,
+    financialCategory: primary.financialCategory,
+    posPriceRp: totalPos,
+    directMaterialCostRp: totalHpp,
+    linkedInventoryItemId: primary.linkedInventoryItemId ?? null,
+    inventoryUsageQty: primary.inventoryUsageQty,
+    services: safeServices,
+  };
 }
 
 export const OrdersScreen: React.FC = () => {
@@ -119,7 +182,7 @@ export const OrdersScreen: React.FC = () => {
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
-  const [deadlineHours, setDeadlineHours] = useState(48);
+  const [deadlineDays, setDeadlineDays] = useState(2);
   const [draftBaseTimestamp] = useState(() => Date.now());
   const [expressFeeRp, setExpressFeeRp] = useState(0);
   const [deliveryFeeRp, setDeliveryFeeRp] = useState(0);
@@ -129,6 +192,7 @@ export const OrdersScreen: React.FC = () => {
   const [orderSource, setOrderSource] = useState<OrderSource>('POS_COUNTER');
   const [draftShoes, setDraftShoes] = useState<NewShoeInput[]>(() => {
     const def = defaultCatalogForServiceCode('DEEP_CLEAN');
+    const line = makeServiceLineFromCatalog(def, 'CUSTOMER', null);
     return [
       {
         brand: '',
@@ -144,7 +208,9 @@ export const OrdersScreen: React.FC = () => {
         directMaterialCostRp: def.defaultDirectMaterialCostRp,
         linkedInventoryItemId: def.linkedInventoryItemId ?? null,
         inventoryUsageQty: def.inventoryUsageQty,
-        deadlineMillis: Date.now() + 48 * 3_600_000,
+        deadlineDays: 2,
+        deadlineMillis: computeDeadlineMillisFromDays(2),
+        services: [line],
       },
     ];
   });
@@ -152,7 +218,7 @@ export const OrdersScreen: React.FC = () => {
 
   // Detail & Action Modals
   const [paymentModalOrder, setPaymentModalOrder] = useState<Order | null>(null);
-  const [paymentAmountInput, setPaymentAmountInput] = useState('');
+  const [paymentAmountVal, setPaymentAmountVal] = useState(0);
   const [paymentMethodInput, setPaymentMethodInput] = useState('QRIS');
   const [paymentNotesInput, setPaymentNotesInput] = useState('');
   const [reverseTxId, setReverseTxId] = useState<string | null>(null);
@@ -160,11 +226,12 @@ export const OrdersScreen: React.FC = () => {
   const [reverseMode, setReverseMode] = useState<'REVERSAL' | 'REFUND'>('REVERSAL');
 
   const [editShoeTarget, setEditShoeTarget] = useState<Shoe | null>(null);
-  const [editShoePrice, setEditShoePrice] = useState('');
-  const [editShoeCost, setEditShoeCost] = useState('');
+  const [editShoePrice, setEditShoePrice] = useState(0);
+  const [editShoeCost, setEditShoeCost] = useState(0);
 
   const [deadlineTargetShoe, setDeadlineTargetShoe] = useState<Shoe | null>(null);
-  const [deadlineInputVal, setDeadlineInputVal] = useState('');
+  const [deadlineDateVal, setDeadlineDateVal] = useState('');
+  const [deadlineDaysVal, setDeadlineDaysVal] = useState(2);
   const [deadlineReason, setDeadlineReason] = useState('');
 
   const [usageTargetShoe, setUsageTargetShoe] = useState<Shoe | null>(null);
@@ -208,18 +275,35 @@ export const OrdersScreen: React.FC = () => {
   const applyPartnerPricingToDraftShoes = (nextEntity: OrderEntityType, partner: Partner | null) => {
     setDraftShoes((prev) =>
       prev.map((s) => {
-        const cat = state.catalogItems.find((c) => c.catalogCode === s.serviceCatalogCode);
-        if (!cat) return s;
-        return {
-          ...s,
-          posPriceRp: resolveCatalogPriceForPartner(cat, nextEntity, partner),
-        };
+        const lines = s.services && s.services.length > 0 ? s.services : [
+          {
+            id: generateId('svc'),
+            serviceCatalogCode: s.serviceCatalogCode,
+            catalogDisplayName: s.catalogDisplayName,
+            serviceCode: s.serviceCode,
+            financialCategory: s.financialCategory,
+            posPriceRp: s.posPriceRp,
+            directMaterialCostRp: s.directMaterialCostRp,
+            linkedInventoryItemId: s.linkedInventoryItemId ?? null,
+            inventoryUsageQty: s.inventoryUsageQty,
+          },
+        ];
+        const updatedLines = lines.map((line) => {
+          const cat = state.catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
+          if (!cat) return line;
+          return {
+            ...line,
+            posPriceRp: resolveCatalogPriceForPartner(cat, nextEntity, partner),
+          };
+        });
+        return syncShoeWithServices(s, updatedLines);
       })
     );
   };
 
   const resetCreateForm = () => {
     const def = defaultCatalogForServiceCode('DEEP_CLEAN');
+    const line = makeServiceLineFromCatalog(def, 'CUSTOMER', null);
     setEntityType('CUSTOMER');
     setSelectedCustomerId('');
     setSelectedPartnerId('');
@@ -227,7 +311,7 @@ export const OrdersScreen: React.FC = () => {
     setCustomerName('');
     setCustomerPhone('');
     setOrderNotes('');
-    setDeadlineHours(48);
+    setDeadlineDays(2);
     setExpressFeeRp(0);
     setDeliveryFeeRp(0);
     setDiscountRp(0);
@@ -249,7 +333,9 @@ export const OrdersScreen: React.FC = () => {
         directMaterialCostRp: def.defaultDirectMaterialCostRp,
         linkedInventoryItemId: def.linkedInventoryItemId ?? null,
         inventoryUsageQty: def.inventoryUsageQty,
-        deadlineMillis: Date.now() + 48 * 3_600_000,
+        deadlineDays: 2,
+        deadlineMillis: computeDeadlineMillisFromDays(2),
+        services: [line],
       },
     ]);
     setDraftPhotos([]);
@@ -257,7 +343,7 @@ export const OrdersScreen: React.FC = () => {
 
   const addDraftShoe = () => {
     const def = defaultCatalogForServiceCode('REGLUE');
-    const resolvedPrice = resolveCatalogPriceForPartner(def, entityType, selectedPartner);
+    const line = makeServiceLineFromCatalog(def, entityType, selectedPartner);
     setDraftShoes((prev) => [
       ...prev,
       {
@@ -270,35 +356,89 @@ export const OrdersScreen: React.FC = () => {
         serviceCatalogCode: def.catalogCode,
         catalogDisplayName: def.displayName,
         financialCategory: def.financialCategory,
-        posPriceRp: resolvedPrice,
-        directMaterialCostRp: def.defaultDirectMaterialCostRp,
-        linkedInventoryItemId: def.linkedInventoryItemId ?? null,
-        inventoryUsageQty: def.inventoryUsageQty,
-        deadlineMillis: Date.now() + deadlineHours * 3_600_000,
+        posPriceRp: line.posPriceRp,
+        directMaterialCostRp: line.directMaterialCostRp,
+        linkedInventoryItemId: line.linkedInventoryItemId ?? null,
+        inventoryUsageQty: line.inventoryUsageQty,
+        deadlineDays,
+        deadlineMillis: computeDeadlineMillisFromDays(deadlineDays),
+        services: [line],
       },
     ]);
   };
 
-  const selectCatalogForShoe = (idx: number, catalogCode: string) => {
+  const getShoeServices = (shoe: NewShoeInput): ShoeServiceLine[] => {
+    if (shoe.services && shoe.services.length > 0) return shoe.services;
+    return [
+      {
+        id: 'primary',
+        serviceCatalogCode: shoe.serviceCatalogCode,
+        catalogDisplayName: shoe.catalogDisplayName,
+        serviceCode: shoe.serviceCode,
+        financialCategory: shoe.financialCategory,
+        posPriceRp: shoe.posPriceRp,
+        directMaterialCostRp: shoe.directMaterialCostRp,
+        linkedInventoryItemId: shoe.linkedInventoryItemId ?? null,
+        inventoryUsageQty: shoe.inventoryUsageQty,
+      },
+    ];
+  };
+
+  const addServiceToShoe = (shoeIdx: number) => {
+    setDraftShoes((prev) =>
+      prev.map((shoe, i) => {
+        if (i !== shoeIdx) return shoe;
+        const current = getShoeServices(shoe);
+        const existingCodes = new Set(current.map((c) => c.serviceCatalogCode));
+        const fallbackCatalog =
+          state.catalogItems.find((c) => c.active && !existingCodes.has(c.catalogCode)) ??
+          defaultCatalogForServiceCode('REGLUE');
+        const newLine = makeServiceLineFromCatalog(fallbackCatalog, entityType, selectedPartner);
+        return syncShoeWithServices(shoe, [...current, newLine]);
+      })
+    );
+  };
+
+  const removeServiceFromShoe = (shoeIdx: number, lineIdx: number) => {
+    setDraftShoes((prev) =>
+      prev.map((shoe, i) => {
+        if (i !== shoeIdx) return shoe;
+        const current = getShoeServices(shoe);
+        if (current.length <= 1) return shoe;
+        return syncShoeWithServices(
+          shoe,
+          current.filter((_, idx) => idx !== lineIdx)
+        );
+      })
+    );
+  };
+
+  const updateShoeServiceCatalog = (shoeIdx: number, lineIdx: number, catalogCode: string) => {
     const item = state.catalogItems.find((c) => c.catalogCode === catalogCode);
     if (!item) return;
-    const resolvedPrice = resolveCatalogPriceForPartner(item, entityType, selectedPartner);
+    const newLine = makeServiceLineFromCatalog(item, entityType, selectedPartner);
     setDraftShoes((prev) =>
-      prev.map((s, i) =>
-        i === idx
-          ? {
-              ...s,
-              serviceCatalogCode: item.catalogCode,
-              catalogDisplayName: item.displayName,
-              serviceCode: item.workshopServiceCode,
-              financialCategory: item.financialCategory,
-              posPriceRp: resolvedPrice,
-              directMaterialCostRp: item.defaultDirectMaterialCostRp,
-              linkedInventoryItemId: item.linkedInventoryItemId ?? null,
-              inventoryUsageQty: item.inventoryUsageQty || (item.linkedInventoryItemId ? 1 : 0),
-            }
-          : s
-      )
+      prev.map((shoe, i) => {
+        if (i !== shoeIdx) return shoe;
+        const current = getShoeServices(shoe);
+        const updated = current.map((l, idx) => (idx === lineIdx ? { ...newLine, id: l.id ?? newLine.id } : l));
+        return syncShoeWithServices(shoe, updated);
+      })
+    );
+  };
+
+  const updateShoeServiceField = (
+    shoeIdx: number,
+    lineIdx: number,
+    patch: Partial<ShoeServiceLine>
+  ) => {
+    setDraftShoes((prev) =>
+      prev.map((shoe, i) => {
+        if (i !== shoeIdx) return shoe;
+        const current = getShoeServices(shoe);
+        const updated = current.map((l, idx) => (idx === lineIdx ? { ...l, ...patch } : l));
+        return syncShoeWithServices(shoe, updated);
+      })
     );
   };
 
@@ -357,12 +497,17 @@ export const OrdersScreen: React.FC = () => {
         ? selectedPartner?.phone || customerPhone
         : customerPhone;
 
+    const safeDays = Math.max(1, Math.round(deadlineDays || 2));
     const res = await createOrderWithShoes({
       customerName: effectiveCustomerName,
       customerPhone: effectivePhone,
       notes: orderNotes,
-      deadlineHours,
-      shoes: draftShoes,
+      deadlineDays: safeDays,
+      deadlineHours: safeDays * 24,
+      shoes: draftShoes.map((s) => ({
+        ...s,
+        services: getShoeServices(s),
+      })),
       billing: {
         entityType,
         customerId: entityType === 'CUSTOMER' ? selectedCustomerId || null : null,
@@ -416,15 +561,15 @@ export const OrdersScreen: React.FC = () => {
     : [];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3.5 sm:space-y-4">
       <SectionHeader
         title="Order & Point of Sale (POS)"
-        subtitle="Pilih klasifikasi Customer Retail / Mitra B2B, DP manual fleksibel (mulai Rp0), deadline per pasang, pemakaian bahan, dan reversal pembayaran"
+        subtitle="Customer Retail / Mitra B2B, multi-layanan per pasang, DP manual fleksibel, & tenggat per hari"
         action={
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+            className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
           >
             <Plus className="h-4 w-4" />
             Order Baru POS
@@ -432,18 +577,18 @@ export const OrdersScreen: React.FC = () => {
         }
       />
 
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <div className="relative flex-1 lg:max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari no. order, mitra, PO mitra, nama pelanggan, HP..."
+            placeholder="Cari no. order, mitra, PO mitra, nama, HP..."
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
           />
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-1.5">
           <FilterChipRow
             options={[
               { value: 'ALL' as const, label: 'Semua Tipe' },
@@ -475,7 +620,7 @@ export const OrdersScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => setCreateOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
             >
               <Plus className="h-4 w-4" />
               Buat Order Pertama
@@ -483,7 +628,7 @@ export const OrdersScreen: React.FC = () => {
           }
         />
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {visibleOrders.map((order) => {
             const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
             const photos = state.orderPhotos.filter((p) => p.orderId === order.id);
@@ -493,11 +638,11 @@ export const OrdersScreen: React.FC = () => {
             const isPartner = order.entityType === 'PARTNER';
 
             return (
-              <ReShoesCard key={order.id} className="space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono-num text-base font-extrabold">{order.orderNumber}</span>
+              <ReShoesCard key={order.id} className="space-y-3">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono-num text-sm sm:text-base font-extrabold">{order.orderNumber}</span>
                       <StatusBadge
                         label={ORDER_ENTITY_TYPE_LABELS[order.entityType ?? 'CUSTOMER']}
                         tone={isPartner ? 'gold' : 'neutral'}
@@ -506,7 +651,7 @@ export const OrdersScreen: React.FC = () => {
                       <StatusBadge label={payBadge.label} tone={payBadge.tone} />
                       <StatusBadge label={ORDER_SOURCE_LABELS[order.orderSource]} tone="neutral" />
                     </div>
-                    <div className="mt-1 text-xs font-bold text-[var(--text-primary)]">
+                    <div className="mt-1 truncate text-xs font-bold text-[var(--text-primary)]">
                       {isPartner ? (
                         <>
                           Mitra: {order.partnerName || order.customerName}
@@ -523,10 +668,10 @@ export const OrdersScreen: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="text-right">
-                    <div className="font-mono-num text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                  <div className="flex items-baseline justify-between gap-2 border-t border-[var(--divider-subtle)] pt-1.5 sm:block sm:border-0 sm:pt-0 sm:text-right">
+                    <div className="font-mono-num text-sm sm:text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
                     <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                      DP Awal: {formatRupiah(order.downPaymentRp)} • Kas Masuk: {formatRupiah(order.amountPaidRp)}
+                      DP: {formatRupiah(order.downPaymentRp)} • Masuk: {formatRupiah(order.amountPaidRp)}
                       {remaining > 0 && (
                         <span className="ml-1 font-bold text-[var(--error)]">
                           (Sisa {formatRupiah(remaining)})
@@ -536,8 +681,8 @@ export const OrdersScreen: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Shoes Table/List */}
-                <div className="space-y-2 rounded-xl bg-[var(--surface-secondary)] p-3">
+                {/* Shoes List */}
+                <div className="space-y-1.5 rounded-xl bg-[var(--surface-secondary)] p-2 sm:p-2.5">
                   {orderShoes.map((shoe) => {
                     const sBadge = getStatusToneAndLabel(shoe.status);
                     const shoeUsageCount = state.pairInventoryUsage.filter(
@@ -547,10 +692,10 @@ export const OrdersScreen: React.FC = () => {
                     return (
                       <div
                         key={shoe.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2.5 text-xs"
+                        className="flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                       >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             {shoe.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
                             <span className="font-mono-num font-extrabold">{shoe.shoeCode}</span>
                             <StatusBadge label={sBadge.label} tone={sBadge.tone} />
@@ -570,19 +715,31 @@ export const OrdersScreen: React.FC = () => {
                           <div className="font-semibold">
                             {shoe.brand} {shoe.model} • {shoe.serviceName}
                           </div>
+                          {shoe.serviceLines && shoe.serviceLines.length > 1 && (
+                            <div className="flex flex-wrap gap-1 text-[10px] text-[var(--text-secondary)]">
+                              {shoe.serviceLines.map((line, lineI) => (
+                                <span
+                                  key={line.id ?? lineI}
+                                  className="rounded-md bg-[var(--surface-secondary)] px-1.5 py-0.5 font-medium"
+                                >
+                                  {lineI + 1}. {line.catalogDisplayName} ({formatRupiah(line.posPriceRp)})
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <div className="text-[11px] text-[var(--text-muted)]">
                             {FINANCIAL_CATEGORY_LABELS[shoe.financialCategory].shortLabel} • Harga:{' '}
                             <span className="font-mono-num font-bold text-[var(--text-primary)]">
                               {formatRupiah(shoe.posPriceRp)}
                             </span>{' '}
-                            • HPP Bahan:{' '}
+                            • HPP:{' '}
                             <span className="font-mono-num">{formatRupiah(shoe.directMaterialCostRp)}</span>
                             {shoeUsageCount > 0 && (
                               <span className="ml-2 text-[var(--info)]">• {shoeUsageCount} bahan aktif</span>
                             )}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex shrink-0 items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
@@ -592,7 +749,7 @@ export const OrdersScreen: React.FC = () => {
                               setUsageStatus('CONSUMED');
                               setUsageNotes('');
                             }}
-                            className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
                             title="Pemakaian Bahan per Pasang"
                           >
                             <Package className="h-3.5 w-3.5 text-[var(--info)]" />
@@ -601,10 +758,11 @@ export const OrdersScreen: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setDeadlineTargetShoe(shoe);
-                              setDeadlineInputVal(formatDateTimeInput(shoe.deadlineMillis));
+                              setDeadlineDateVal(formatDateInput(shoe.deadlineMillis));
+                              setDeadlineDaysVal(diffDaysFromNow(shoe.deadlineMillis));
                               setDeadlineReason('');
                             }}
-                            className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
                             title="Edit Deadline Pasang Ini"
                           >
                             <Clock className="h-3.5 w-3.5 text-[var(--warning)]" />
@@ -612,7 +770,7 @@ export const OrdersScreen: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setQrShoe(shoe)}
-                            className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
                             title="QR Tag Sepatu"
                           >
                             <QrCode className="h-3.5 w-3.5" />
@@ -621,10 +779,10 @@ export const OrdersScreen: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setEditShoeTarget(shoe);
-                              setEditShoePrice(String(shoe.posPriceRp));
-                              setEditShoeCost(String(shoe.directMaterialCostRp));
+                              setEditShoePrice(shoe.posPriceRp);
+                              setEditShoeCost(shoe.directMaterialCostRp);
                             }}
-                            className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
                             title="Edit Harga & HPP Bahan"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
@@ -637,13 +795,13 @@ export const OrdersScreen: React.FC = () => {
 
                 {/* Order Photos Strip */}
                 {photos.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-1.5">
                     {photos.map((ph) => (
                       <button
                         key={ph.id}
                         type="button"
                         onClick={() => setLightbox({ url: ph.imageDataUrl, caption: `${order.orderNumber} • ${ph.caption ?? ''}` })}
-                        className="h-14 w-14 overflow-hidden rounded-xl border border-[var(--border-default)]"
+                        className="h-12 w-12 overflow-hidden rounded-xl border border-[var(--border-default)] sm:h-14 sm:w-14"
                       >
                         <img src={ph.imageDataUrl} alt="Order" className="h-full w-full object-cover" />
                       </button>
@@ -652,11 +810,11 @@ export const OrdersScreen: React.FC = () => {
                 )}
 
                 {/* Order Action Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-3">
-                  <div className="flex flex-wrap gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]">
                       <Camera className="h-3.5 w-3.5" />
-                      <span>Tambah Foto</span>
+                      <span>Foto</span>
                       <input
                         type="file"
                         accept="image/*"
@@ -675,7 +833,7 @@ export const OrdersScreen: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openReceiptModal(order)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
                     >
                       <Printer className="h-3.5 w-3.5" />
                       Kwitansi & WA
@@ -684,27 +842,27 @@ export const OrdersScreen: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setPaymentModalOrder(order);
-                        setPaymentAmountInput(remaining > 0 ? String(remaining) : '0');
+                        setPaymentAmountVal(remaining > 0 ? remaining : 0);
                         setPaymentMethodInput(order.paymentMethod || 'QRIS');
                         setPaymentNotesInput('');
                         setReverseTxId(null);
                         setReverseReason('');
                       }}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold ${
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold ${
                         remaining > 0
                           ? 'bg-[#167942] text-white'
                           : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
                       }`}
                     >
                       <CreditCard className="h-3.5 w-3.5" />
-                      {remaining > 0 ? 'Catat Pelunasan' : 'Riwayat Kas / Reversal'}
+                      {remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
                     </button>
                   </div>
 
                   <button
                     type="button"
                     onClick={() => setDeleteTarget(order)}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--error)]/30 px-2.5 py-1.5 text-xs font-semibold text-[var(--error)] hover:bg-[var(--error-bg)]"
+                    className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--error)]/30 px-2.5 py-1.5 text-xs font-semibold text-[var(--error)] hover:bg-[var(--error-bg)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Hapus
@@ -721,13 +879,13 @@ export const OrdersScreen: React.FC = () => {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="Input Order Baru (POS Workshop)"
-        subtitle="Pisahkan order Customer Retail & Mitra B2B, atur DP manual fleksibel, dan tentukan deadline per pasang sepatu"
+        subtitle="Customer Retail / Mitra B2B • Multi-layanan per pasang • Tenggat dalam hari"
         maxWidthClass="max-w-3xl"
       >
-        <form onSubmit={handleCreateSubmit} className="space-y-4">
+        <form onSubmit={handleCreateSubmit} className="space-y-3.5">
           {/* Classification Switch */}
-          <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
-            <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5">
+            <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
               1. Klasifikasi Order (Customer vs Mitra) *
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -739,13 +897,13 @@ export const OrdersScreen: React.FC = () => {
                   setPartnerOrderNumber('');
                   applyPartnerPricingToDraftShoes('CUSTOMER', null);
                 }}
-                className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-bold transition-colors ${
+                className={`flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
                   entityType === 'CUSTOMER'
                     ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
                     : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)]'
                 }`}
               >
-                <UserSquare2 className="h-4 w-4" />
+                <UserSquare2 className="h-4 w-4 shrink-0" />
                 Customer Retail
               </button>
               <button
@@ -756,22 +914,22 @@ export const OrdersScreen: React.FC = () => {
                   setOrderSource('B2B');
                   applyPartnerPricingToDraftShoes('PARTNER', selectedPartner);
                 }}
-                className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-bold transition-colors ${
+                className={`flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
                   entityType === 'PARTNER'
                     ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
                     : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)]'
                 }`}
               >
-                <Building2 className="h-4 w-4" />
-                Mitra B2B / Reseller
+                <Building2 className="h-4 w-4 shrink-0" />
+                Mitra B2B
               </button>
             </div>
           </div>
 
           {entityType === 'CUSTOMER' ? (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <div className="sm:col-span-2">
-                <label className="mb-1 block text-xs font-bold">Pilih Customer Terdaftar (Opsional)</label>
+                <label className="mb-1 block text-[11px] font-bold">Pilih Customer Terdaftar (Opsional)</label>
                 <select
                   value={selectedCustomerId}
                   onChange={(e) => {
@@ -794,7 +952,7 @@ export const OrdersScreen: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-bold">Nama Pelanggan *</label>
+                <label className="mb-1 block text-[11px] font-bold">Nama Pelanggan *</label>
                 <input
                   type="text"
                   required
@@ -808,7 +966,7 @@ export const OrdersScreen: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-bold">No. WhatsApp Pelanggan</label>
+                <label className="mb-1 block text-[11px] font-bold">No. WhatsApp Pelanggan</label>
                 <input
                   type="tel"
                   value={customerPhone}
@@ -819,9 +977,9 @@ export const OrdersScreen: React.FC = () => {
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/30 p-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/30 p-2.5 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-bold">Pilih Mitra B2B / Reseller *</label>
+                <label className="mb-1 block text-[11px] font-bold">Pilih Mitra B2B / Reseller *</label>
                 <select
                   required
                   value={selectedPartnerId}
@@ -844,7 +1002,7 @@ export const OrdersScreen: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-bold">No. Referensi / Batch Mitra</label>
+                <label className="mb-1 block text-[11px] font-bold">No. Referensi / Batch Mitra</label>
                 <input
                   type="text"
                   value={partnerOrderNumber}
@@ -856,15 +1014,15 @@ export const OrdersScreen: React.FC = () => {
               {selectedPartner && (
                 <div className="sm:col-span-2 text-[11px] text-[var(--text-secondary)]">
                   PIC: <strong>{selectedPartner.contactPerson || '-'}</strong> • Telp: {selectedPartner.phone || '-'} • Termin:{' '}
-                  <strong>{selectedPartner.paymentTerms || 'Sesuai Kesepakatan'}</strong> • Harga katalog otomatis disesuaikan aturan mitra.
+                  <strong>{selectedPartner.paymentTerms || 'Sesuai Kesepakatan'}</strong>
                 </div>
               )}
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="mb-1 block text-xs font-bold">Sumber Order</label>
+              <label className="mb-1 block text-[11px] font-bold">Sumber Order</label>
               <select
                 value={orderSource}
                 onChange={(e) => setOrderSource(e.target.value as OrderSource)}
@@ -878,33 +1036,41 @@ export const OrdersScreen: React.FC = () => {
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-bold">Estimasi Default Order (Jam)</label>
-              <input
-                type="number"
-                min={4}
-                max={720}
-                value={deadlineHours}
-                onChange={(e) => {
-                  const hrs = Number(e.target.value) || 48;
-                  setDeadlineHours(hrs);
-                  const newDl = Date.now() + hrs * 3_600_000;
-                  setDraftShoes((prev) => prev.map((s) => ({ ...s, deadlineMillis: newDl })));
+              <label className="mb-1 block text-[11px] font-bold">
+                Tenggat Default (Hari)
+                <span className="ml-1 font-normal text-[var(--text-muted)]">
+                  • {formatDate(computeDeadlineMillisFromDays(deadlineDays, draftBaseTimestamp))}
+                </span>
+              </label>
+              <NumericInput
+                min={1}
+                max={365}
+                emptyFallback={2}
+                value={deadlineDays}
+                onChange={(days) => {
+                  const safeDays = Math.max(1, Math.round(days || 1));
+                  setDeadlineDays(days);
+                  const newDl = computeDeadlineMillisFromDays(safeDays);
+                  setDraftShoes((prev) =>
+                    prev.map((s) => ({ ...s, deadlineDays: safeDays, deadlineMillis: newDl }))
+                  );
                 }}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none"
+                placeholder="2"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               />
             </div>
           </div>
 
           {/* Shoes List */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
                 Daftar Sepatu ({draftShoes.length} Pasang)
               </span>
               <button
                 type="button"
                 onClick={addDraftShoe}
-                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] px-3 py-1 text-xs font-bold hover:bg-[var(--surface-secondary)]"
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-strong)] px-3 py-1.5 text-xs font-bold hover:bg-[var(--surface-secondary)]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Tambah Sepatu
@@ -912,56 +1078,37 @@ export const OrdersScreen: React.FC = () => {
             </div>
 
             {draftShoes.map((shoe, idx) => {
-              const linkedInvId = resolveInventoryItemIdForShoe(shoe, state.catalogItems);
-              const invItem = linkedInvId ? state.inventoryItems.find((i) => i.id === linkedInvId) : null;
+              const services = getShoeServices(shoe);
+              const shoeDays = shoe.deadlineDays ?? deadlineDays;
+              const shoeDeadlineMs =
+                shoe.deadlineMillis ?? computeDeadlineMillisFromDays(shoeDays, draftBaseTimestamp);
+
               return (
                 <div
                   key={idx}
-                  className="space-y-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5"
+                  className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 sm:p-3"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold">Sepatu #{idx + 1}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-extrabold">Sepatu #{idx + 1}</span>
+                      <StatusBadge label={`${services.length} Layanan`} tone="info" />
+                      <span className="font-mono-num text-xs font-bold text-[var(--primary)]">
+                        {formatRupiah(shoe.posPriceRp)}
+                      </span>
+                    </div>
                     {draftShoes.length > 1 && (
                       <button
                         type="button"
                         onClick={() => setDraftShoes((prev) => prev.filter((_, i) => i !== idx))}
                         className="text-xs font-semibold text-[var(--error)]"
                       >
-                        Hapus
+                        Hapus Pasang
                       </button>
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="sm:col-span-2">
-                      <label className="mb-1 block text-[11px] font-bold">Layanan Katalog POS</label>
-                      <select
-                        value={shoe.serviceCatalogCode}
-                        onChange={(e) => selectCatalogForShoe(idx, e.target.value)}
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs outline-none"
-                      >
-                        {state.catalogItems
-                          .filter((c) => c.active)
-                          .map((item) => {
-                            const price = resolveCatalogPriceForPartner(item, entityType, selectedPartner);
-                            return (
-                              <option key={item.catalogCode} value={item.catalogCode}>
-                                [{item.groupName}] {item.displayName} — {formatRupiah(price)}
-                                {price !== item.defaultPosPriceRp ? ' (Harga Mitra)' : ''}
-                              </option>
-                            );
-                          })}
-                      </select>
-                      {invItem && (
-                        <div className="mt-1 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--info)]">
-                          <Package className="h-3.5 w-3.5" />
-                          <span>
-                            Potong otomatis stok: {invItem.name} (Stok saat ini: {invItem.currentStock} {invItem.unit})
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
+                  {/* Shoe Identity */}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <div>
                       <label className="mb-1 block text-[11px] font-bold">Merk Sepatu *</label>
                       <input
@@ -972,7 +1119,7 @@ export const OrdersScreen: React.FC = () => {
                           setDraftShoes((prev) => prev.map((s, i) => (i === idx ? { ...s, brand: e.target.value } : s)))
                         }
                         placeholder="Nike / Adidas / NB"
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
                       />
                     </div>
                     <div>
@@ -984,10 +1131,10 @@ export const OrdersScreen: React.FC = () => {
                           setDraftShoes((prev) => prev.map((s, i) => (i === idx ? { ...s, model: e.target.value } : s)))
                         }
                         placeholder="Air Force 1 / Samba"
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
                       />
                     </div>
-                    <div>
+                    <div className="col-span-2 sm:col-span-1">
                       <label className="mb-1 block text-[11px] font-bold">Warna & Material</label>
                       <input
                         type="text"
@@ -996,91 +1143,199 @@ export const OrdersScreen: React.FC = () => {
                           setDraftShoes((prev) => prev.map((s, i) => (i === idx ? { ...s, color: e.target.value } : s)))
                         }
                         placeholder="Putih / Mesh & Suede"
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Workflow Teknisi</label>
-                      <select
-                        value={shoe.serviceCode}
-                        onChange={(e) =>
-                          setDraftShoes((prev) =>
-                            prev.map((s, i) => (i === idx ? { ...s, serviceCode: e.target.value as ServiceCode } : s))
-                          )
-                        }
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
-                      >
-                        {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
-                          <option key={sc} value={sc}>
-                            {SERVICE_CODE_LABELS[sc]}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Harga POS Pasang Ini (Rp)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={shoe.posPriceRp}
-                        onChange={(e) =>
-                          setDraftShoes((prev) =>
-                            prev.map((s, i) => (i === idx ? { ...s, posPriceRp: Number(e.target.value) || 0 } : s))
-                          )
-                        }
-                        className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">HPP Bahan Langsung (Rp)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={shoe.directMaterialCostRp}
-                        onChange={(e) =>
-                          setDraftShoes((prev) =>
-                            prev.map((s, i) =>
-                              i === idx ? { ...s, directMaterialCostRp: Number(e.target.value) || 0 } : s
-                            )
-                          )
-                        }
-                        className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <label className="mb-1 block text-[11px] font-bold">Deadline Pasang Ini</label>
-                      <input
-                        type="datetime-local"
-                        value={formatDateTimeInput(shoe.deadlineMillis ?? draftBaseTimestamp + deadlineHours * 3_600_000)}
-                        onChange={(e) => {
-                          const parsed = parseDateTimeInput(e.target.value);
-                          setDraftShoes((prev) =>
-                            prev.map((s, i) => (i === idx ? { ...s, deadlineMillis: parsed } : s))
-                          );
-                        }}
-                        className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs outline-none"
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
                       />
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold">
-                      <Camera className="h-3.5 w-3.5" />
-                      <span>Foto Kondisi Awal</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) handleDraftPhotoUpload(file, idx);
-                          e.target.value = '';
+                  {/* Multi-Service Lines per Pair */}
+                  <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-[var(--text-secondary)]">
+                        Layanan Pasang Ini ({services.length} layanan • Total {formatRupiah(shoe.posPriceRp)})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => addServiceToShoe(idx)}
+                        className="inline-flex min-h-[32px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--primary)]/40 bg-[var(--primary-tint)] px-2.5 py-1 text-[11px] font-bold text-[var(--primary)] hover:opacity-90"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Tambah Layanan
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {services.map((line, lineIdx) => {
+                        const linkedInvId = resolveInventoryItemIdForShoe(
+                          {
+                            linkedInventoryItemId: line.linkedInventoryItemId,
+                            serviceCatalogCode: line.serviceCatalogCode,
+                            catalogDisplayName: line.catalogDisplayName,
+                          },
+                          state.catalogItems
+                        );
+                        const invItem = linkedInvId
+                          ? state.inventoryItems.find((inv) => inv.id === linkedInvId)
+                          : null;
+
+                        return (
+                          <div
+                            key={line.id ?? lineIdx}
+                            className="space-y-1.5 rounded-lg border border-[var(--divider-subtle)] bg-[var(--surface-secondary)]/70 p-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
+                                Layanan #{lineIdx + 1}
+                              </span>
+                              {services.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeServiceFromShoe(idx, lineIdx)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--error)] hover:underline"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                              <div className="col-span-2">
+                                <label className="mb-0.5 block text-[10px] font-bold">Layanan Katalog POS</label>
+                                <select
+                                  value={line.serviceCatalogCode}
+                                  onChange={(e) => updateShoeServiceCatalog(idx, lineIdx, e.target.value)}
+                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
+                                >
+                                  {state.catalogItems
+                                    .filter((c) => c.active)
+                                    .map((item) => {
+                                      const price = resolveCatalogPriceForPartner(item, entityType, selectedPartner);
+                                      return (
+                                        <option key={item.catalogCode} value={item.catalogCode}>
+                                          [{item.groupName}] {item.displayName} — {formatRupiah(price)}
+                                          {price !== item.defaultPosPriceRp ? ' (Mitra)' : ''}
+                                        </option>
+                                      );
+                                    })}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="mb-0.5 block text-[10px] font-bold">Workflow Teknisi</label>
+                                <select
+                                  value={line.serviceCode}
+                                  onChange={(e) =>
+                                    updateShoeServiceField(idx, lineIdx, {
+                                      serviceCode: e.target.value as ServiceCode,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
+                                >
+                                  {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
+                                    <option key={sc} value={sc}>
+                                      {SERVICE_CODE_LABELS[sc]}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="mb-0.5 block text-[10px] font-bold">Harga Layanan (Rp)</label>
+                                <NumericInput
+                                  min={0}
+                                  value={line.posPriceRp}
+                                  onChange={(val) =>
+                                    updateShoeServiceField(idx, lineIdx, { posPriceRp: Math.max(0, val) })
+                                  }
+                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs font-bold outline-none"
+                                />
+                              </div>
+                              <div className="col-span-2 sm:col-span-2">
+                                <label className="mb-0.5 block text-[10px] font-bold">HPP Bahan Layanan Ini (Rp)</label>
+                                <NumericInput
+                                  min={0}
+                                  value={line.directMaterialCostRp}
+                                  onChange={(val) =>
+                                    updateShoeServiceField(idx, lineIdx, { directMaterialCostRp: Math.max(0, val) })
+                                  }
+                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
+                                />
+                              </div>
+                              {invItem && (
+                                <div className="col-span-2 flex items-center gap-1.5 text-[10px] font-semibold text-[var(--info)]">
+                                  <Package className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate">
+                                    Stok otomatis: {invItem.name} ({invItem.currentStock} {invItem.unit})
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Per-Shoe Day Deadline & Initial Photo */}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Tenggat (Hari)</label>
+                      <NumericInput
+                        min={1}
+                        max={365}
+                        emptyFallback={deadlineDays}
+                        value={shoeDays}
+                        onChange={(days) => {
+                          const safeD = Math.max(1, Math.round(days || 1));
+                          setDraftShoes((prev) =>
+                            prev.map((s, i) =>
+                              i === idx
+                                ? {
+                                    ...s,
+                                    deadlineDays: days,
+                                    deadlineMillis: computeDeadlineMillisFromDays(safeD),
+                                  }
+                                : s
+                            )
+                          );
                         }}
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
                       />
-                    </label>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {draftPhotos.filter((p) => p.targetShoeIndex === idx).length} foto terlampir
-                    </span>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Tanggal Jadi</label>
+                      <input
+                        type="date"
+                        value={formatDateInput(shoeDeadlineMs)}
+                        onChange={(e) => {
+                          const parsed = parseDeadlineDateInput(e.target.value);
+                          const calcDays = diffDaysFromNow(parsed);
+                          setDraftShoes((prev) =>
+                            prev.map((s, i) =>
+                              i === idx
+                                ? { ...s, deadlineDays: calcDays, deadlineMillis: parsed }
+                                : s
+                            )
+                          );
+                        }}
+                        className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
+                      />
+                    </div>
+                    <div className="col-span-2 flex items-end justify-between gap-2 sm:col-span-1">
+                      <label className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs font-semibold">
+                        <Camera className="h-3.5 w-3.5" />
+                        <span>Foto Awal ({draftPhotos.filter((p) => p.targetShoeIndex === idx).length})</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleDraftPhotoUpload(file, idx);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
                   </div>
                 </div>
               );
@@ -1088,35 +1343,32 @@ export const OrdersScreen: React.FC = () => {
           </div>
 
           {/* Billing POS */}
-          <div className="grid grid-cols-2 gap-3 rounded-2xl border border-[var(--border-default)] p-3.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--border-default)] p-3 sm:grid-cols-4">
             <div>
               <label className="mb-1 block text-[11px] font-bold">Express Fee (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 value={expressFeeRp}
-                onChange={(e) => setExpressFeeRp(Number(e.target.value) || 0)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
+                onChange={setExpressFeeRp}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
               <label className="mb-1 block text-[11px] font-bold">Antar-Jemput (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 value={deliveryFeeRp}
-                onChange={(e) => setDeliveryFeeRp(Number(e.target.value) || 0)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
+                onChange={setDeliveryFeeRp}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
               <label className="mb-1 block text-[11px] font-bold">Diskon (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 value={discountRp}
-                onChange={(e) => setDiscountRp(Number(e.target.value) || 0)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
+                onChange={setDiscountRp}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
@@ -1141,7 +1393,7 @@ export const OrdersScreen: React.FC = () => {
             </div>
 
             <div className="col-span-2 sm:col-span-2">
-              <div className="mb-1 flex items-center justify-between">
+              <div className="mb-1 flex items-center justify-between gap-2">
                 <label className="text-[11px] font-bold">DP Manual / Bayar Awal (Rp)</label>
                 <div className="flex items-center gap-2">
                   <button
@@ -1149,7 +1401,7 @@ export const OrdersScreen: React.FC = () => {
                     onClick={() => setAmountPaidRp(0)}
                     className="text-[11px] font-semibold text-[var(--text-muted)] hover:underline"
                   >
-                    Rp0 (Belum Bayar)
+                    Rp0
                   </button>
                   <button
                     type="button"
@@ -1160,13 +1412,12 @@ export const OrdersScreen: React.FC = () => {
                   </button>
                 </div>
               </div>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 max={totalBillDraft}
                 value={amountPaidRp}
-                onChange={(e) => setAmountPaidRp(Math.max(0, Number(e.target.value) || 0))}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold"
+                onChange={(val) => setAmountPaidRp(Math.max(0, val))}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold"
               />
               <div className="mt-1 text-[10px] text-[var(--text-muted)]">
                 Status:{' '}
@@ -1191,13 +1442,13 @@ export const OrdersScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => setCreateOpen(false)}
-              className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              className="min-h-[40px] rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
             >
               Batal
             </button>
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-5 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
             >
               <CheckCircle2 className="h-4 w-4" />
               Simpan Order & Buat Tiket
@@ -1214,11 +1465,11 @@ export const OrdersScreen: React.FC = () => {
           setReverseTxId(null);
         }}
         title={`Kas POS & Riwayat Transaksi • ${activePaymentOrderLive?.orderNumber ?? ''}`}
-        subtitle="Tambahkan pelunasan/cicilan atau lakukan Reversal/Refund dengan audit trail (riwayat tetap tersimpan)"
+        subtitle="Tambahkan pelunasan/cicilan atau lakukan Reversal/Refund dengan audit trail"
         maxWidthClass="max-w-lg"
       >
         {activePaymentOrderLive && (
-          <div className="space-y-4">
+          <div className="space-y-3.5">
             <div className="rounded-xl bg-[var(--surface-secondary)] p-3 text-xs">
               <div className="flex justify-between">
                 <span>Total Tagihan</span>
@@ -1244,12 +1495,11 @@ export const OrdersScreen: React.FC = () => {
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[11px] font-bold">Nominal (Rp)</label>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={1}
-                      value={paymentAmountInput}
-                      onChange={(e) => setPaymentAmountInput(e.target.value)}
-                      className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                      value={paymentAmountVal}
+                      onChange={setPaymentAmountVal}
+                      className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                     />
                   </div>
                   <div>
@@ -1278,16 +1528,16 @@ export const OrdersScreen: React.FC = () => {
                   onClick={async () => {
                     const res = await recordOrderPosPayment(
                       activePaymentOrderLive.id,
-                      Number(paymentAmountInput) || 0,
+                      paymentAmountVal,
                       paymentMethodInput,
                       paymentNotesInput
                     );
                     if (res.ok) {
-                      setPaymentAmountInput('0');
+                      setPaymentAmountVal(0);
                       setPaymentNotesInput('');
                     }
                   }}
-                  className="w-full rounded-xl bg-[#167942] py-2 text-xs font-bold text-white"
+                  className="min-h-[40px] w-full rounded-xl bg-[#167942] py-2 text-xs font-bold text-white"
                 >
                   Simpan Pembayaran
                 </button>
@@ -1314,7 +1564,7 @@ export const OrdersScreen: React.FC = () => {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge
                               label={PAYMENT_TX_TYPE_LABELS[tx.transactionType]}
                               tone={isNegative ? 'error' : 'success'}
@@ -1424,29 +1674,29 @@ export const OrdersScreen: React.FC = () => {
           <div className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-bold">Harga Layanan POS (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
+                min={0}
                 value={editShoePrice}
-                onChange={(e) => setEditShoePrice(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                onChange={setEditShoePrice}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold">Biaya Bahan Langsung / HPP (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
+                min={0}
                 value={editShoeCost}
-                onChange={(e) => setEditShoeCost(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                onChange={setEditShoeCost}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
             </div>
             <button
               type="button"
               onClick={() => {
-                void updateShoeFinancials(editShoeTarget.id, Number(editShoePrice) || 0, Number(editShoeCost) || 0);
+                void updateShoeFinancials(editShoeTarget.id, editShoePrice, editShoeCost);
                 setEditShoeTarget(null);
               }}
-              className="w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
+              className="min-h-[40px] w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
             >
               Simpan Perubahan
             </button>
@@ -1454,24 +1704,45 @@ export const OrdersScreen: React.FC = () => {
         )}
       </ModalDialog>
 
-      {/* Edit Shoe Deadline Modal (Owner/Admin with Audit Trail) */}
+      {/* Edit Shoe Deadline Modal (Day-Based) */}
       <ModalDialog
         open={Boolean(deadlineTargetShoe)}
         onClose={() => setDeadlineTargetShoe(null)}
-        title={`Edit Deadline Pasang • ${deadlineTargetShoe?.queueCode || deadlineTargetShoe?.shoeCode || ''}`}
-        subtitle="Perubahan deadline dicatat otomatis ke audit produksi dan memperbarui countdown live."
+        title={`Edit Tenggat Pasang • ${deadlineTargetShoe?.queueCode || deadlineTargetShoe?.shoeCode || ''}`}
+        subtitle="Atur tenggat per hari atau tanggal target. Dicatat otomatis ke audit produksi."
         maxWidthClass="max-w-sm"
       >
         {deadlineTargetShoe && (
           <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-xs font-bold">Target Deadline Baru</label>
-              <input
-                type="datetime-local"
-                value={deadlineInputVal}
-                onChange={(e) => setDeadlineInputVal(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-              />
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-xs font-bold">Tenggat (Hari)</label>
+                <NumericInput
+                  min={1}
+                  max={365}
+                  emptyFallback={1}
+                  value={deadlineDaysVal}
+                  onChange={(days) => {
+                    const safeD = Math.max(1, Math.round(days || 1));
+                    setDeadlineDaysVal(days);
+                    setDeadlineDateVal(formatDateInput(computeDeadlineMillisFromDays(safeD)));
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold">Tanggal Target</label>
+                <input
+                  type="date"
+                  value={deadlineDateVal}
+                  onChange={(e) => {
+                    setDeadlineDateVal(e.target.value);
+                    const parsed = parseDeadlineDateInput(e.target.value);
+                    setDeadlineDaysVal(diffDaysFromNow(parsed));
+                  }}
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold">Alasan Perubahan</label>
@@ -1488,14 +1759,14 @@ export const OrdersScreen: React.FC = () => {
               onClick={async () => {
                 const res = await updateShoeDeadline({
                   shoeId: deadlineTargetShoe.id,
-                  deadlineMillis: parseDateTimeInput(deadlineInputVal),
-                  reason: deadlineReason.trim() || 'Penyesuaian deadline oleh admin/owner',
+                  deadlineMillis: parseDeadlineDateInput(deadlineDateVal),
+                  reason: deadlineReason.trim() || 'Penyesuaian tenggat hari oleh admin/owner',
                 });
                 if (res.ok) setDeadlineTargetShoe(null);
               }}
-              className="w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
+              className="min-h-[40px] w-full rounded-xl bg-[var(--primary)] py-2.5 text-xs font-bold text-[var(--text-inverted)]"
             >
-              Simpan Deadline Baru
+              Simpan Tenggat Baru
             </button>
           </div>
         )}
@@ -1510,8 +1781,8 @@ export const OrdersScreen: React.FC = () => {
         maxWidthClass="max-w-lg"
       >
         {usageTargetShoe && (
-          <div className="space-y-4">
-            <div className="space-y-2.5 rounded-xl bg-[var(--surface-secondary)] p-3.5 text-xs">
+          <div className="space-y-3.5">
+            <div className="space-y-2.5 rounded-xl bg-[var(--surface-secondary)] p-3 text-xs">
               <div className="font-bold">Tambah Pemakaian Bahan</div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div className="sm:col-span-2">
@@ -1529,13 +1800,13 @@ export const OrdersScreen: React.FC = () => {
                       ))}
                   </select>
                 </div>
-                <input
-                  type="number"
+                <NumericInput
+                  allowDecimal
                   min={0.1}
-                  step="0.1"
+                  emptyFallback={1}
                   value={usageQty}
-                  onChange={(e) => setUsageQty(Number(e.target.value) || 1)}
-                  className="font-mono-num rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
+                  onChange={setUsageQty}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs"
                 />
                 <select
                   value={usageStatus}
@@ -1567,7 +1838,7 @@ export const OrdersScreen: React.FC = () => {
                       notes: usageNotes,
                     });
                   }}
-                  className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                  className="min-h-[38px] rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
                 >
                   Catat Bahan
                 </button>

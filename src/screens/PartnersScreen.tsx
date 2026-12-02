@@ -13,6 +13,7 @@ import {
   KpiMetricCard,
   LiveDeadlineBadge,
   ModalDialog,
+  NumericInput,
   PrintableDocumentModal,
   ReShoesCard,
   ResponsiveDataView,
@@ -622,16 +623,16 @@ export const PartnersScreen: React.FC = () => {
                           </option>
                         ))}
                       </select>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
+                        emptyFallback={0}
                         value={rule.partnerPriceRp}
-                        onChange={(e) => {
+                        onChange={(val) => {
                           const next = [...(editing.pricingRules ?? [])];
-                          next[idx] = { ...rule, partnerPriceRp: Math.max(0, Number(e.target.value)) };
+                          next[idx] = { ...rule, partnerPriceRp: val };
                           setEditing({ ...editing, pricingRules: next });
                         }}
-                        className="font-mono-num col-span-4 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1.5"
+                        className="col-span-4 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1.5"
                       />
                       <button
                         type="button"

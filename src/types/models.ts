@@ -587,6 +587,7 @@ export interface Shoe {
   material?: string | null;
   serviceCode: ServiceCode;
   serviceName: string;
+  serviceLines?: ShoeServiceLine[];
   templateId: string;
   templateVersion: number;
   initialConditionNotes?: string | null;
@@ -956,6 +957,19 @@ export interface StageProgressHistory {
   createdAt: number;
 }
 
+export interface ShoeServiceLine {
+  id?: string;
+  serviceCatalogCode: string;
+  catalogDisplayName: string;
+  serviceCode: ServiceCode;
+  financialCategory: FinancialCategory;
+  posPriceRp: number;
+  directMaterialCostRp: number;
+  otherDirectCostRp?: number;
+  linkedInventoryItemId?: string | null;
+  inventoryUsageQty: number;
+}
+
 export interface NewShoeInput {
   brand: string;
   model: string;
@@ -970,8 +984,10 @@ export interface NewShoeInput {
   directMaterialCostRp: number;
   otherDirectCostRp?: number;
   deadlineMillis?: number;
+  deadlineDays?: number;
   linkedInventoryItemId?: string | null;
   inventoryUsageQty: number;
+  services?: ShoeServiceLine[];
 }
 
 export interface PosOrderBillingInput {

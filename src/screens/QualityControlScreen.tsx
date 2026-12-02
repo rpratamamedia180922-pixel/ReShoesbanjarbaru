@@ -4,6 +4,7 @@ import {
   EmptyStateCard,
   FullScreenPhotoModal,
   ModalDialog,
+  NumericInput,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -239,22 +240,20 @@ export const QualityControlScreen: React.FC = () => {
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-bold">Tambahan Bahan (Rp)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     value={extraMaterialCostRp}
-                    onChange={(e) => setExtraMaterialCostRp(Number(e.target.value) || 0)}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                    onChange={setExtraMaterialCostRp}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-bold">Tambahan Upah (Rp)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     value={extraLaborCostRp}
-                    onChange={(e) => setExtraLaborCostRp(Number(e.target.value) || 0)}
-                    className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+                    onChange={setExtraLaborCostRp}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
                   />
                 </div>
               </div>

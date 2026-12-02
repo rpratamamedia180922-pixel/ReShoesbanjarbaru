@@ -23,6 +23,7 @@ import {
   FullScreenPhotoModal,
   KpiMetricCard,
   ModalDialog,
+  NumericInput,
   PrintableDocumentModal,
   ReShoesCard,
   ResponsiveDataView,
@@ -97,7 +98,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
   const [opexCatCode, setOpexCatCode] = useState<OpexCategoryCode>('RENT_UTILITIES');
   const [opexTitle, setOpexTitle] = useState('');
   const [opexDesc, setOpexDesc] = useState('');
-  const [opexAmount, setOpexAmount] = useState('');
+  const [opexAmount, setOpexAmount] = useState(0);
   const [opexMethod, setOpexMethod] = useState('Transfer Bank');
   const [opexVendor, setOpexVendor] = useState('');
   const [opexStatus, setOpexStatus] = useState<OpexStatus>('APPROVED');
@@ -107,14 +108,14 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
   const [otherType, setOtherType] = useState<OtherFinancialType>('OTHER_INCOME');
   const [otherDateStr, setOtherDateStr] = useState(() => formatDateInput(Date.now()));
   const [otherTitle, setOtherTitle] = useState('');
-  const [otherAmount, setOtherAmount] = useState('');
+  const [otherAmount, setOtherAmount] = useState(0);
   const [otherNotes, setOtherNotes] = useState('');
 
   const [targetModalOpen, setTargetModalOpen] = useState(false);
-  const [targetRev, setTargetRev] = useState(String(state.ownerTarget.targetMonthlyRevenueRp));
-  const [targetCm, setTargetCm] = useState(String(state.ownerTarget.targetContributionMarginPct));
-  const [targetOpm, setTargetOpm] = useState(String(state.ownerTarget.targetOperatingProfitMarginPct));
-  const [targetMaxOpex, setTargetMaxOpex] = useState(String(state.ownerTarget.maxOpexRatioPct));
+  const [targetRev, setTargetRev] = useState(state.ownerTarget.targetMonthlyRevenueRp);
+  const [targetCm, setTargetCm] = useState(state.ownerTarget.targetContributionMarginPct);
+  const [targetOpm, setTargetOpm] = useState(state.ownerTarget.targetOperatingProfitMarginPct);
+  const [targetMaxOpex, setTargetMaxOpex] = useState(state.ownerTarget.maxOpexRatioPct);
 
   // What-If Simulator
   const [simPriceDeltaPct, setSimPriceDeltaPct] = useState(0);
@@ -235,7 +236,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
 
   const handleSaveOpex = (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = Number(opexAmount);
+    const amt = opexAmount;
     if (!opexTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
       showToast('Judul biaya & nominal > Rp0 wajib diisi.', 'warning');
       return;
@@ -255,7 +256,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
     });
     setOpexTitle('');
     setOpexDesc('');
-    setOpexAmount('');
+    setOpexAmount(0);
     setOpexVendor('');
     setOpexReceiptUrl(null);
     setOpexModalOpen(false);
@@ -263,7 +264,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
 
   const handleSaveOtherEntry = (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = Number(otherAmount);
+    const amt = otherAmount;
     if (!otherTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
       showToast('Judul & nominal > Rp0 wajib diisi.', 'warning');
       return;
@@ -276,7 +277,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
       amountRp: Math.round(amt),
     });
     setOtherTitle('');
-    setOtherAmount('');
+    setOtherAmount(0);
     setOtherNotes('');
     setOtherModalOpen(false);
   };
@@ -284,10 +285,10 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
   const handleSaveTarget = (e: React.FormEvent) => {
     e.preventDefault();
     saveOwnerTarget({
-      targetMonthlyRevenueRp: Math.max(0, Number(targetRev) || 0),
-      targetContributionMarginPct: Math.max(0, Math.min(100, Number(targetCm) || 0)),
-      targetOperatingProfitMarginPct: Math.max(0, Math.min(100, Number(targetOpm) || 0)),
-      maxOpexRatioPct: Math.max(0, Math.min(100, Number(targetMaxOpex) || 0)),
+      targetMonthlyRevenueRp: Math.max(0, targetRev || 0),
+      targetContributionMarginPct: Math.max(0, Math.min(100, targetCm || 0)),
+      targetOperatingProfitMarginPct: Math.max(0, Math.min(100, targetOpm || 0)),
+      maxOpexRatioPct: Math.max(0, Math.min(100, targetMaxOpex || 0)),
     });
     setTargetModalOpen(false);
   };
@@ -1518,13 +1519,13 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block font-semibold">Nominal (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 required
-                min={1}
+                min={0}
+                emptyFallback={0}
                 value={opexAmount}
-                onChange={(e) => setOpexAmount(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                onChange={setOpexAmount}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
             </div>
             <div>
@@ -1609,13 +1610,13 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
             </div>
             <div>
               <label className="mb-1 block font-semibold">Nominal (Rp)</label>
-              <input
-                type="number"
+              <NumericInput
                 required
-                min={1}
+                min={0}
+                emptyFallback={0}
                 value={otherAmount}
-                onChange={(e) => setOtherAmount(e.target.value)}
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                onChange={setOtherAmount}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
             </div>
           </div>
@@ -1658,38 +1659,48 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
         <form onSubmit={handleSaveTarget} className="space-y-3 text-xs">
           <div>
             <label className="mb-1 block font-semibold">Target Pendapatan Bulanan (Rp)</label>
-            <input
-              type="number"
+            <NumericInput
+              min={0}
+              emptyFallback={0}
               value={targetRev}
-              onChange={(e) => setTargetRev(e.target.value)}
-              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              onChange={setTargetRev}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
             />
           </div>
           <div>
             <label className="mb-1 block font-semibold">Target Contribution Margin (%)</label>
-            <input
-              type="number"
+            <NumericInput
+              min={0}
+              max={100}
+              allowDecimal
+              emptyFallback={0}
               value={targetCm}
-              onChange={(e) => setTargetCm(e.target.value)}
-              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              onChange={setTargetCm}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
             />
           </div>
           <div>
             <label className="mb-1 block font-semibold">Target Operating Profit Margin (%)</label>
-            <input
-              type="number"
+            <NumericInput
+              min={0}
+              max={100}
+              allowDecimal
+              emptyFallback={0}
               value={targetOpm}
-              onChange={(e) => setTargetOpm(e.target.value)}
-              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              onChange={setTargetOpm}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
             />
           </div>
           <div>
             <label className="mb-1 block font-semibold">Batas Maksimal Rasio OPEX (%)</label>
-            <input
-              type="number"
+            <NumericInput
+              min={0}
+              max={100}
+              allowDecimal
+              emptyFallback={0}
               value={targetMaxOpex}
-              onChange={(e) => setTargetMaxOpex(e.target.value)}
-              className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              onChange={setTargetMaxOpex}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">

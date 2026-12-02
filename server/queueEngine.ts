@@ -55,6 +55,7 @@ import {
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
+  ShoeServiceLine,
   ShoeStatus,
   StageProgressHistory,
   SystemSettings,
@@ -802,7 +803,8 @@ export class ProductionQueueEngine {
       customerName: string;
       customerPhone?: string;
       notes?: string;
-      deadlineHours: number;
+      deadlineHours?: number;
+      deadlineDays?: number;
       deadlineMillis?: number;
       createdAtOverride?: number;
       shoes: NewShoeInput[];
@@ -821,6 +823,36 @@ export class ProductionQueueEngine {
     if (!params.customerName.trim() || params.shoes.length === 0) {
       throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra dan minimal 1 pasang sepatu wajib diisi.');
     }
+
+    const normalizedShoeLines = (shoeInput: NewShoeInput): ShoeServiceLine[] => {
+      if (shoeInput.services && shoeInput.services.length > 0) {
+        return shoeInput.services.map((line) => ({
+          id: line.id,
+          serviceCatalogCode: line.serviceCatalogCode,
+          catalogDisplayName: line.catalogDisplayName,
+          serviceCode: line.serviceCode,
+          financialCategory: line.financialCategory,
+          posPriceRp: Math.max(0, Number(line.posPriceRp) || 0),
+          directMaterialCostRp: Math.max(0, Number(line.directMaterialCostRp) || 0),
+          otherDirectCostRp: Math.max(0, Number(line.otherDirectCostRp) || 0),
+          linkedInventoryItemId: line.linkedInventoryItemId ?? null,
+          inventoryUsageQty: Math.max(0, Number(line.inventoryUsageQty) || 0),
+        }));
+      }
+      return [
+        {
+          serviceCatalogCode: shoeInput.serviceCatalogCode,
+          catalogDisplayName: shoeInput.catalogDisplayName,
+          serviceCode: shoeInput.serviceCode,
+          financialCategory: shoeInput.financialCategory,
+          posPriceRp: Math.max(0, Number(shoeInput.posPriceRp) || 0),
+          directMaterialCostRp: Math.max(0, Number(shoeInput.directMaterialCostRp) || 0),
+          otherDirectCostRp: Math.max(0, Number(shoeInput.otherDirectCostRp) || 0),
+          linkedInventoryItemId: shoeInput.linkedInventoryItemId ?? null,
+          inventoryUsageQty: Math.max(0, Number(shoeInput.inventoryUsageQty) || 0),
+        },
+      ];
+    };
 
     return this.runTx(() => {
       const now = params.createdAtOverride ?? Date.now();
@@ -851,9 +883,16 @@ export class ProductionQueueEngine {
       const nextSeq = settings.orderSequence + 1;
       const orderNumber = `ORD-${String(nextSeq).padStart(4, '0')}`;
       const orderId = generateId('ord');
-      const deadlineMillis = params.deadlineMillis ?? now + Math.max(1, params.deadlineHours) * 3_600_000;
+      const effectiveHours =
+        params.deadlineDays && params.deadlineDays > 0
+          ? params.deadlineDays * 24
+          : Math.max(1, params.deadlineHours ?? 48);
+      const deadlineMillis = params.deadlineMillis ?? now + effectiveHours * 3_600_000;
 
-      const subtotal = params.shoes.reduce((a, s) => a + Math.max(0, s.posPriceRp), 0);
+      const subtotal = params.shoes.reduce(
+        (a, s) => a + normalizedShoeLines(s).reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
+        0
+      );
       const totalBill = Math.max(
         0,
         subtotal + Math.max(0, params.billing.expressFeeRp) + Math.max(0, params.billing.deliveryFeeRp) - Math.max(0, params.billing.discountRp)
@@ -996,13 +1035,45 @@ export class ProductionQueueEngine {
         const shoeId = generateId('shoe');
         const shoeCode = `SH-${String(nextSeq).padStart(4, '0')}-${String(idx + 1).padStart(2, '0')}`;
         const queueCode = `RSQ-${String(nextQueueCounter).padStart(3, '0')}`;
-        const shoeDeadlineMillis = shoeInput.deadlineMillis ?? deadlineMillis;
-        const tpl =
-          templates.find((t) => t.code === shoeInput.serviceCode && t.active) ??
-          templates.find((t) => t.code === shoeInput.serviceCode) ??
+        const shoeDeadlineMillis =
+          shoeInput.deadlineMillis ??
+          (shoeInput.deadlineDays && shoeInput.deadlineDays > 0
+            ? now + shoeInput.deadlineDays * 86_400_000
+            : deadlineMillis);
+
+        const serviceLines = normalizedShoeLines(shoeInput);
+        const primaryLine = serviceLines[0];
+        const primaryTpl =
+          templates.find((t) => t.code === primaryLine.serviceCode && t.active) ??
+          templates.find((t) => t.code === primaryLine.serviceCode) ??
           templates[0];
-        const stages = [...tpl.stageConfigs].filter((s) => s.active).sort((a, b) => a.orderIndex - b.orderIndex);
-        const displayServiceName = shoeInput.catalogDisplayName?.trim() || tpl.name;
+
+        const flattenedStages: Array<{
+          line: ShoeServiceLine;
+          displayServiceName: string;
+          stg: ServiceTemplate['stageConfigs'][number];
+        }> = [];
+        const lineNames: string[] = [];
+
+        serviceLines.forEach((line) => {
+          const tpl =
+            templates.find((t) => t.code === line.serviceCode && t.active) ??
+            templates.find((t) => t.code === line.serviceCode) ??
+            templates[0];
+          const displayServiceName = line.catalogDisplayName?.trim() || tpl.name;
+          lineNames.push(displayServiceName);
+          const activeStages = [...tpl.stageConfigs]
+            .filter((s) => s.active)
+            .sort((a, b) => a.orderIndex - b.orderIndex);
+          activeStages.forEach((stg) => {
+            flattenedStages.push({ line, displayServiceName, stg });
+          });
+        });
+
+        const combinedServiceName = lineNames.join(' + ');
+        const shoePosPriceRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0);
+        const shoeMaterialCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.directMaterialCostRp), 0);
+        const shoeOtherCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.otherDirectCostRp ?? 0), 0);
 
         const shoe: Shoe = {
           id: shoeId,
@@ -1019,25 +1090,26 @@ export class ProductionQueueEngine {
           model: shoeInput.model.trim() || null,
           color: shoeInput.color.trim() || null,
           material: shoeInput.material.trim() || null,
-          serviceCode: shoeInput.serviceCode,
-          serviceName: displayServiceName,
-          templateId: tpl.id,
-          templateVersion: tpl.version,
+          serviceCode: primaryLine.serviceCode,
+          serviceName: combinedServiceName,
+          serviceLines,
+          templateId: primaryTpl.id,
+          templateVersion: primaryTpl.version,
           initialConditionNotes: shoeInput.initialConditionNotes.trim() || null,
           qrPayload: `RESHOES|${orderNumber}|${shoeCode}|${queueCode}|${shoeId}`,
           status: 'WAITING',
           currentStageIndex: 0,
-          totalStages: Math.max(1, stages.length),
+          totalStages: Math.max(1, flattenedStages.length),
           archived: false,
           archiveBatchId: null,
           deadlineMillis: shoeDeadlineMillis,
           createdAt: now,
           updatedAt: now,
-          serviceCatalogCode: shoeInput.serviceCatalogCode,
-          financialCategory: shoeInput.financialCategory,
-          posPriceRp: Math.max(0, shoeInput.posPriceRp),
-          directMaterialCostRp: Math.max(0, shoeInput.directMaterialCostRp),
-          otherDirectCostRp: Math.max(0, shoeInput.otherDirectCostRp ?? 0),
+          serviceCatalogCode: primaryLine.serviceCatalogCode,
+          financialCategory: primaryLine.financialCategory,
+          posPriceRp: shoePosPriceRp,
+          directMaterialCostRp: shoeMaterialCostRp,
+          otherDirectCostRp: shoeOtherCostRp,
           recognizedRevenueAtMillis: null,
           globalQueueSeq: nextGlobalSeq,
           queueStatus: 'ACTIVE',
@@ -1052,8 +1124,8 @@ export class ProductionQueueEngine {
         this.saveShoe(shoe);
         createdShoes.push(shoe);
 
-        stages.forEach((stg, stgIdx) => {
-          const stageQueueKey = `${shoe.serviceCode}:${stg.stageCode}`;
+        flattenedStages.forEach(({ line, displayServiceName, stg }, flatIdx) => {
+          const stageQueueKey = `${line.serviceCode}:${stg.stageCode}`;
           stageQueueKeysToRecompute.add(stageQueueKey);
 
           const maxQRow = this.db
@@ -1068,11 +1140,11 @@ export class ProductionQueueEngine {
             shoeId,
             shoeCode,
             shoeSummary: `${shoe.brand}${shoe.model ? ` ${shoe.model}` : ''} (${shoe.color || '-'})`,
-            serviceCode: shoe.serviceCode,
+            serviceCode: line.serviceCode,
             serviceName: displayServiceName,
             stageCode: stg.stageCode,
-            stageName: stg.name,
-            stageOrder: stg.orderIndex,
+            stageName: serviceLines.length > 1 ? `${stg.name} (${displayServiceName})` : stg.name,
+            stageOrder: flatIdx,
             requiredSkill: stg.requiredSkill,
             estimatedMinutes: stg.estimatedMinutes,
             wageSnapshotRp: stg.tariffRp,
@@ -1080,7 +1152,7 @@ export class ProductionQueueEngine {
             requirePhotoBefore: stg.requirePhotoBefore,
             requirePhotoProcess: stg.requirePhotoProcess,
             requirePhotoAfter: stg.requirePhotoAfter,
-            status: stgIdx === 0 ? 'WAITING' : 'LOCKED',
+            status: flatIdx === 0 ? 'WAITING' : 'LOCKED',
             technicianId: null,
             technicianName: null,
             assignedToAccountId: null,
@@ -1113,55 +1185,57 @@ export class ProductionQueueEngine {
           deepLinkScreen: 'production_control_center',
         });
 
-        const invId = resolveInventoryItemIdForShoe(shoeInput, catalogItems);
-        if (invId) {
-          const qty = Math.max(1, shoeInput.inventoryUsageQty || 1);
-          const itemIdx = updatedInventory.findIndex((i) => i.id === invId);
-          if (itemIdx >= 0) {
-            const target = updatedInventory[itemIdx];
-            const before = target.currentStock;
-            const after = before - qty;
-            updatedInventory[itemIdx] = { ...target, currentStock: after, updatedAt: now };
-            newMovements.push({
-              id: generateId('mov'),
-              itemId: target.id,
-              itemName: target.name,
-              movementType: 'STOCK_OUT_ORDER',
-              quantityDelta: -qty,
-              stockBefore: before,
-              stockAfter: after,
-              unitCostRp: target.unitCostRp,
-              referenceOrderId: orderId,
-              referenceOrderNumber: orderNumber,
-              referenceShoeCode: shoeCode,
-              notes: `Pemakaian otomatis order ${orderNumber} (${shoeCode})`,
-              actorUid: actor.id,
-              actorName: actor.displayName,
-              createdAt: now,
-            });
-            newPairUsages.push({
-              id: generateId('piu'),
-              orderId,
-              orderNumber,
-              shoeId,
-              shoeCode,
-              inventoryItemId: target.id,
-              inventoryItemName: target.name,
-              unit: target.unit,
-              quantityUsed: qty,
-              unitCostRp: target.unitCostRp,
-              totalCostRp: qty * target.unitCostRp,
-              stockBefore: before,
-              stockAfter: after,
-              status: 'CONSUMED',
-              notes: `Otomatis dari layanan ${displayServiceName}`,
-              actorId: actor.id,
-              actorName: actor.displayName,
-              createdAt: now,
-              updatedAt: now,
-            });
+        serviceLines.forEach((line) => {
+          const invId = resolveInventoryItemIdForShoe(line, catalogItems);
+          if (invId) {
+            const qty = Math.max(1, line.inventoryUsageQty || 1);
+            const itemIdx = updatedInventory.findIndex((i) => i.id === invId);
+            if (itemIdx >= 0) {
+              const target = updatedInventory[itemIdx];
+              const before = target.currentStock;
+              const after = before - qty;
+              updatedInventory[itemIdx] = { ...target, currentStock: after, updatedAt: now };
+              newMovements.push({
+                id: generateId('mov'),
+                itemId: target.id,
+                itemName: target.name,
+                movementType: 'STOCK_OUT_ORDER',
+                quantityDelta: -qty,
+                stockBefore: before,
+                stockAfter: after,
+                unitCostRp: target.unitCostRp,
+                referenceOrderId: orderId,
+                referenceOrderNumber: orderNumber,
+                referenceShoeCode: shoeCode,
+                notes: `Pemakaian otomatis order ${orderNumber} (${shoeCode} - ${line.catalogDisplayName})`,
+                actorUid: actor.id,
+                actorName: actor.displayName,
+                createdAt: now,
+              });
+              newPairUsages.push({
+                id: generateId('piu'),
+                orderId,
+                orderNumber,
+                shoeId,
+                shoeCode,
+                inventoryItemId: target.id,
+                inventoryItemName: target.name,
+                unit: target.unit,
+                quantityUsed: qty,
+                unitCostRp: target.unitCostRp,
+                totalCostRp: qty * target.unitCostRp,
+                stockBefore: before,
+                stockAfter: after,
+                status: 'CONSUMED',
+                notes: `Otomatis dari layanan ${line.catalogDisplayName}`,
+                actorId: actor.id,
+                actorName: actor.displayName,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
           }
-        }
+        });
       });
 
       const createdOrderPhotos: OrderPhoto[] = [];
