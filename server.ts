@@ -277,7 +277,7 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-app.get('/api/health', (_req, res) => {
+app.get(['/api/health', '/api/health/', '/healthz'], (_req, res) => {
   res.json({ ok: true, clients: wsClients.size, timestamp: Date.now() });
 });
 

@@ -16,6 +16,13 @@ import {
   OwnerFinancialAnalytics,
 } from '../domain/financialEngine';
 import {
+  buildHealthEndpointUrl,
+  CURRENT_SHARED_SERVER_URL,
+  formatHealthHttpError,
+  migrateStoredServerUrl,
+  normalizeServerBaseUrl,
+} from '../utils/serverUrl';
+import {
   AppearanceMode,
   AppRole,
   AppScreenId,
@@ -142,8 +149,10 @@ const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
 const DEFAULT_APK_SERVER_URL = (
   import.meta.env.VITE_SERVER_URL ||
-  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
+  CURRENT_SHARED_SERVER_URL
 ).trim();
+
+export { normalizeServerBaseUrl };
 
 function detectStandaloneShell(): boolean {
   if (typeof window === 'undefined') return false;
@@ -155,41 +164,22 @@ function detectStandaloneShell(): boolean {
   );
 }
 
-export function normalizeServerBaseUrl(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  let withScheme = trimmed;
-  if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(withScheme)) {
-    const isLocalOrIp =
-      /^(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(
-        withScheme
-      ) || /^[^/]+:\d+(\/|$)/.test(withScheme);
-    withScheme = `${isLocalOrIp ? 'http' : 'https'}://${withScheme}`;
-  }
-  try {
-    const parsed = new URL(withScheme);
-    let pathname = parsed.pathname.replace(/\/+$/, '');
-    if (/\/api(\/.*)?$/i.test(pathname)) {
-      pathname = pathname.replace(/\/api(\/.*)?$/i, '');
-    }
-    return `${parsed.origin}${pathname}`;
-  } catch {
-    return withScheme.replace(/\/+$/, '');
-  }
-}
-
 function loadInitialServerUrl(): string {
+  const standalone = detectStandaloneShell();
   try {
     const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY);
-    if (saved !== null && saved.trim() !== '') {
-      return normalizeServerBaseUrl(saved);
+    const { resolvedUrl, migrated } = migrateStoredServerUrl(saved, standalone, DEFAULT_APK_SERVER_URL);
+    if (migrated) {
+      if (resolvedUrl) {
+        localStorage.setItem(SERVER_URL_STORAGE_KEY, resolvedUrl);
+      } else {
+        localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+      }
     }
+    return resolvedUrl;
   } catch {
-    // Ignore storage read errors
+    return standalone && DEFAULT_APK_SERVER_URL ? normalizeServerBaseUrl(DEFAULT_APK_SERVER_URL) : '';
   }
-  return detectStandaloneShell() && DEFAULT_APK_SERVER_URL
-    ? normalizeServerBaseUrl(DEFAULT_APK_SERVER_URL)
-    : '';
 }
 
 function createInitialPersistedState(): PersistedState {
@@ -350,6 +340,7 @@ interface ReShoesContextValue {
   ownerInitialized: boolean;
   isSyncing: boolean;
   setServerUrl: (url: string) => string;
+  resetServerUrl: () => string;
   testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }>;
   refreshFromServer: (manual?: boolean) => Promise<void>;
   toasts: ToastItem[];
@@ -981,6 +972,25 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [isStandaloneApp, refreshFromServer, showToast]
   );
 
+  const resetServerUrl = useCallback(() => {
+    const fallback = isStandaloneApp ? normalizeServerBaseUrl(DEFAULT_APK_SERVER_URL) : '';
+    serverUrlRef.current = fallback;
+    setServerUrlState(fallback);
+    try {
+      localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    showToast(
+      fallback
+        ? `URL server direset ke bawaan: ${fallback}`
+        : 'URL server dikembalikan ke server bawaan (same-origin).',
+      'info'
+    );
+    void refreshFromServer();
+    return fallback;
+  }, [isStandaloneApp, refreshFromServer, showToast]);
+
   const testServerConnection = useCallback(
     async (
       candidateUrl?: string
@@ -992,7 +1002,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           error: 'Masukkan URL server workshop terlebih dahulu (contoh: http://192.168.1.10:3000 atau https://server-anda.com).',
         };
       }
-      const endpoint = targetBase ? `${targetBase}/api/health` : '/api/health';
+      const endpoint = buildHealthEndpointUrl(targetBase);
       const started = Date.now();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
@@ -1002,7 +1012,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return {
             ok: false,
             normalizedUrl: targetBase,
-            error: `Server merespons HTTP ${res.status} pada /api/health. Pastikan URL mengarah ke server ReShoes.`,
+            error: formatHealthHttpError(res.status, targetBase),
           };
         }
         const json = (await res.json()) as { ok?: boolean };
@@ -1049,18 +1059,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 error: `Server mengalihkan permintaan (HTTP ${probe.statusCode}). Gunakan URL tujuan akhir secara langsung.`,
               };
             }
-            if (probe.statusCode === 404) {
-              return {
-                ok: false,
-                normalizedUrl: targetBase,
-                error: 'Server merespons HTTP 404 pada /api/health. Pastikan URL server ReShoes benar dan aktif.',
-              };
-            }
             if (probe.statusCode && probe.statusCode >= 400) {
               return {
                 ok: false,
                 normalizedUrl: targetBase,
-                error: `Server merespons HTTP ${probe.statusCode}.`,
+                error: formatHealthHttpError(probe.statusCode, targetBase),
               };
             }
             if (probe.statusCode === 200) {
@@ -3044,6 +3047,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ownerInitialized,
     isSyncing,
     setServerUrl,
+    resetServerUrl,
     testServerConnection,
     refreshFromServer,
     toasts,

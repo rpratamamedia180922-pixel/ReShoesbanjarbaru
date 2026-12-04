@@ -12,6 +12,7 @@ export const AuthScreen: React.FC = () => {
     isStandaloneApp,
     serverUrl,
     setServerUrl,
+    resetServerUrl,
     testServerConnection,
     connectionStatus,
   } = useReShoes();
@@ -332,6 +333,17 @@ export const AuthScreen: React.FC = () => {
                 className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
               >
                 Simpan Server
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = resetServerUrl();
+                  setServerUrlDraft(next);
+                  setConnTestResult(null);
+                }}
+                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold"
+              >
+                Reset Default
               </button>
             </form>
             {connTestResult && (

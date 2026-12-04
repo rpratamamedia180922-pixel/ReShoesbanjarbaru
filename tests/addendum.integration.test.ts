@@ -793,5 +793,44 @@ test('Test I: Rp20k standardized wages, Schema v4 non-destructive migration, edi
   }
 });
 
+test('Test J: Server URL normalization, legacy Cloud Run URL migration & /api/health 404 diagnostics', async () => {
+  const {
+    buildHealthEndpointUrl,
+    CURRENT_SHARED_SERVER_URL,
+    formatHealthHttpError,
+    migrateStoredServerUrl,
+    normalizeServerBaseUrl,
+  } = await import('../src/utils/serverUrl.ts');
+
+  assert.equal(normalizeServerBaseUrl('https://server.example.com/api/health/'), 'https://server.example.com');
+  assert.equal(normalizeServerBaseUrl('https://server.example.com/index.html?foo=1#/queue'), 'https://server.example.com');
+  assert.equal(normalizeServerBaseUrl('https://server.example.com/dashboard'), 'https://server.example.com');
+  assert.equal(normalizeServerBaseUrl('192.168.1.25:3000/api/auth/accounts'), 'http://192.168.1.25:3000');
+  assert.equal(buildHealthEndpointUrl(''), '/api/health');
+  assert.equal(buildHealthEndpointUrl('192.168.1.25:3000/login'), 'http://192.168.1.25:3000/api/health');
+
+  // Legacy dead URL migrates to current Shared App URL in standalone APK mode, and same-origin in web mode
+  const oldDeadUrl = 'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app';
+  const apkMigrated = migrateStoredServerUrl(oldDeadUrl, true, CURRENT_SHARED_SERVER_URL);
+  assert.equal(apkMigrated.migrated, true);
+  assert.equal(apkMigrated.resolvedUrl, CURRENT_SHARED_SERVER_URL);
+
+  const webMigrated = migrateStoredServerUrl(oldDeadUrl, false, CURRENT_SHARED_SERVER_URL);
+  assert.equal(webMigrated.migrated, true);
+  assert.equal(webMigrated.resolvedUrl, '');
+
+  // Custom LAN server URL is preserved intact
+  const customLan = migrateStoredServerUrl('http://192.168.1.10:3000', true, CURRENT_SHARED_SERVER_URL);
+  assert.equal(customLan.migrated, false);
+  assert.equal(customLan.resolvedUrl, 'http://192.168.1.10:3000');
+
+  // Clear 404 diagnostic messages
+  const msgPre = formatHealthHttpError(404, CURRENT_SHARED_SERVER_URL);
+  assert.ok(msgPre.includes('Share App'), 'Harus menjelaskan soal Share App untuk URL ais-pre');
+  const msgLan = formatHealthHttpError(404, 'http://192.168.1.10:3000');
+  assert.ok(msgLan.includes('HTTP 404 pada /api/health'));
+});
+
+
 
 
