@@ -8,6 +8,7 @@ export const AuthScreen: React.FC = () => {
   const {
     state,
     loginWithEmail,
+    loginWithGoogleEmail,
     setAppearanceMode,
     isStandaloneApp,
     serverUrl,
@@ -19,6 +20,7 @@ export const AuthScreen: React.FC = () => {
 
   const [emailInput, setEmailInput] = useState('');
   const [submittingEmail, setSubmittingEmail] = useState<string | null>(null);
+  const [submittingGoogle, setSubmittingGoogle] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
@@ -123,35 +125,57 @@ export const AuthScreen: React.FC = () => {
             </div>
             <span className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold text-[var(--brand-gold)]">
               <ShieldCheck className="h-3.5 w-3.5" />
-              Akses Email &amp; Undangan
+              {connectionStatus === 'online' ? 'Terintegrasi Web Online' : 'Akses Email & Undangan'}
             </span>
           </div>
 
-          <form onSubmit={(e) => void handleFormSubmit(e)} className="flex flex-col gap-2 sm:flex-row">
-            <div className="relative flex-1">
-              <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
-              <input
-                type="email"
-                required
-                autoComplete="email"
-                value={emailInput}
-                onChange={(e) => {
-                  setEmailInput(e.target.value);
-                  if (formError) setFormError(null);
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <form onSubmit={(e) => void handleFormSubmit(e)} className="flex flex-1 flex-col gap-2 sm:flex-row">
+              <div className="relative flex-1">
+                <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={emailInput}
+                  onChange={(e) => {
+                    setEmailInput(e.target.value);
+                    if (formError) setFormError(null);
+                  }}
+                  placeholder="Masukkan email akun atau email undangan (misal: shoesre7@gmail.com)"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2.5 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={Boolean(submittingEmail) || submittingGoogle}
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-5 py-2 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
+              >
+                <span>{submittingEmail ? 'Memasukkan...' : 'Masuk dengan Email'}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </form>
+
+            {!isStandaloneApp && (
+              <button
+                type="button"
+                disabled={Boolean(submittingEmail) || submittingGoogle}
+                onClick={async () => {
+                  setFormError(null);
+                  setSubmittingGoogle(true);
+                  const res = await loginWithGoogleEmail();
+                  setSubmittingGoogle(false);
+                  if (!res.ok) {
+                    setFormError(res.error ?? 'Email Google belum terdaftar atau belum diundang Owner.');
+                  }
                 }}
-                placeholder="Masukkan email akun atau email undangan (misal: shoesre7@gmail.com)"
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2.5 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={Boolean(submittingEmail)}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-5 py-2 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
-            >
-              <span>{submittingEmail ? 'Memasukkan...' : 'Masuk dengan Email'}</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </form>
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-strong)] bg-[var(--surface-secondary)] px-4 py-2 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--surface-tertiary)] disabled:opacity-60"
+              >
+                <Mail className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                <span>{submittingGoogle ? 'Menghubungkan...' : 'Masuk via Google'}</span>
+              </button>
+            )}
+          </div>
 
           {formError && (
             <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-[11px] font-semibold text-[var(--error)]">

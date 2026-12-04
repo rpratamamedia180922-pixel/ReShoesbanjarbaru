@@ -1,0 +1,216 @@
+{
+  "entities": {
+    "ConnectionProbe": {
+      "title": "ConnectionProbe",
+      "description": "Lightweight probe document for Firestore connectivity validation.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Connection status string",
+          "maxLength": 32
+        }
+      },
+      "required": ["status"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name",
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar URL",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "WorkshopRoot": {
+      "title": "WorkshopRoot",
+      "description": "Root metadata document for a ReShoes workshop.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Workshop ID",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopName": {
+          "type": "string",
+          "description": "Workshop display name",
+          "maxLength": 120
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Owner verified email",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "shopName", "ownerUid", "ownerEmail", "createdAt", "updatedAt"]
+    },
+    "WorkshopAccess": {
+      "title": "WorkshopAccess",
+      "description": "Workshop membership and email invite access record keyed by normalized email slug.",
+      "type": "object",
+      "properties": {
+        "memberId": {
+          "type": "string",
+          "description": "Internal member or invite ID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Invited or active member email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Staff display name",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OWNER", "ADMIN", "QC_INSPECTOR", "TECHNICIAN"]
+        },
+        "slotCode": {
+          "type": "string",
+          "description": "Workshop slot badge",
+          "maxLength": 32
+        },
+        "linkedTechnicianId": {
+          "type": "string",
+          "description": "Optional linked technician ID",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "INVITED", "REVOKED"]
+        },
+        "invitedByUid": {
+          "type": "string",
+          "description": "UID of Owner who granted access",
+          "maxLength": 128
+        },
+        "acceptedUid": {
+          "type": "string",
+          "description": "Firebase UID of user who accepted the invite",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["memberId", "email", "displayName", "role", "slotCode", "status", "invitedByUid", "createdAt", "updatedAt"]
+    },
+    "WorkshopSyncChunk": {
+      "title": "WorkshopSyncChunk",
+      "description": "Structured native-map snapshot slice for cross-device web synchronization and pre-update recovery.",
+      "type": "object",
+      "properties": {
+        "workshopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "enum": ["core", "orders", "production", "finance"]
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "payload": {
+          "type": "object",
+          "description": "Structured native Firestore map holding state slice without oversized binary blobs"
+        }
+      },
+      "required": ["workshopId", "chunkId", "revision", "updatedByUid", "updatedByEmail", "updatedAt", "payload"]
+    }
+  },
+  "firestore": {
+    "/test/{probeId}": {
+      "schema": { "$ref": "#/entities/ConnectionProbe" },
+      "description": "Connectivity probe document"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile keyed by Firebase Auth UID"
+    },
+    "/workshops/{workshopId}": {
+      "schema": { "$ref": "#/entities/WorkshopRoot" },
+      "description": "Workshop root configuration"
+    },
+    "/workshops/{workshopId}/access/{accessId}": {
+      "schema": { "$ref": "#/entities/WorkshopAccess" },
+      "description": "Workshop member access and pending email invites keyed by sanitized lowercase email slug"
+    },
+    "/workshops/{workshopId}/syncChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/WorkshopSyncChunk" },
+      "description": "Structured cross-device workshop state chunks"
+    }
+  }
+}

@@ -23,6 +23,17 @@ import {
   normalizeServerBaseUrl,
 } from '../utils/serverUrl';
 import {
+  checkAndAcceptFirestoreInvite,
+  fetchWorkshopChunksFromFirestore,
+  isVerifiedOwnerUser,
+  signInWithGoogleEmail,
+  signOutFirebaseAuth,
+  subscribeFirebaseAuth,
+  syncWorkshopDirectoryToFirestore,
+  syncWorkshopSnapshotToFirestore,
+} from '../services/firebaseWorkshop';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
   AppearanceMode,
   AppRole,
   AppScreenId,
@@ -146,11 +157,33 @@ export interface PersistedState {
 }
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
+const AUTH_TOKEN_STORAGE_KEY = 'reshoes_auth_token_v1';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
 const DEFAULT_APK_SERVER_URL = (
   import.meta.env.VITE_SERVER_URL ||
   CURRENT_SHARED_SERVER_URL
 ).trim();
+
+function loadSavedAuthToken(): string | null {
+  try {
+    const raw = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistAuthToken(token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export { normalizeServerBaseUrl };
 
@@ -352,6 +385,9 @@ interface ReShoesContextValue {
   setupInitialOwnerPin: (pin: string) => Promise<ActionResult>;
   loginAsMember: (memberId: string, pinAttempt: string) => Promise<ActionResult>;
   loginWithEmail: (email: string) => Promise<ActionResult>;
+  loginWithGoogleEmail: () => Promise<ActionResult>;
+  firebaseUserEmail: string | null;
+  syncCloudFirestoreNow: () => Promise<ActionResult>;
   switchAccountAsOwner: (targetMemberId: string) => Promise<ActionResult>;
   returnToOwnerAccount: () => Promise<ActionResult>;
   logout: () => void;
@@ -583,7 +619,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [ownerCustomEndMillis, setOwnerCustomEndMillis] = useState<number | null>(null);
   const [aiNarrativeState, setAiNarrativeState] = useState<AiNarrativeState>({ status: 'idle' });
   const [serverUrl, setServerUrlState] = useState<string>(() => loadInitialServerUrl());
-  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(() => loadSavedAuthToken());
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [rootOwnerId, setRootOwnerId] = useState<string | null>(null);
   const [ownerInitialized, setOwnerInitialized] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -604,6 +641,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     authTokenRef.current = authToken;
   }, [authToken]);
 
+  const firebaseUserRef = useRef<FirebaseUser | null>(firebaseUser);
+  useEffect(() => {
+    firebaseUserRef.current = firebaseUser;
+  }, [firebaseUser]);
+
+  const firestoreSyncRevisionRef = useRef<number>(1);
+  const firestoreHydratedRef = useRef<boolean>(false);
   const lastLocalMutationAtRef = useRef<number>(0);
   const lastFocusSyncAtRef = useRef<number>(0);
 
@@ -635,6 +679,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const clearSessionState = useCallback(() => {
     authTokenRef.current = null;
+    persistAuthToken(null);
     setAuthToken(null);
     setRootOwnerId(null);
     setState((prev) => ({ ...prev, activeMemberId: null }));
@@ -771,6 +816,181 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }, 0);
     return () => clearTimeout(t);
   }, [fetchPublicAccounts, serverUrl]);
+
+  // Restore persisted web/APK session token via /api/auth/session
+  useEffect(() => {
+    const token = authTokenRef.current;
+    if (!token) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(buildApiUrl('/api/auth/session'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cancelled) return;
+        if (res.status === 401) {
+          clearSessionState();
+          return;
+        }
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          member?: WorkshopMember;
+          rootOwnerId?: string | null;
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+        };
+        if (json.member) {
+          if (json.snapshot) {
+            applyServerSnapshot(json.snapshot);
+          }
+          setRootOwnerId(json.rootOwnerId ?? (json.member.role === 'OWNER' ? json.member.id : null));
+          setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+          setCurrentScreen((prev) =>
+            prev === 'dashboard' && json.member!.role === 'TECHNICIAN' ? 'production_queue' : prev
+          );
+          setConnectionStatus('online');
+        }
+      } catch {
+        // Keep token for retry when server becomes reachable
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyServerSnapshot, buildApiUrl, clearSessionState, serverUrl]);
+
+  // Keep Firebase Auth state synchronized
+  useEffect(() => {
+    const unsub = subscribeFirebaseAuth((user) => {
+      setFirebaseUser(user);
+      firebaseUserRef.current = user;
+    });
+    return unsub;
+  }, []);
+
+  // Auto-login via ?email=... or ?invite=... query param when opening web invite link
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const inviteEmail = (params.get('email') || params.get('invite') || '').trim().toLowerCase();
+    if (!inviteEmail || !inviteEmail.includes('@')) return;
+
+    params.delete('email');
+    params.delete('invite');
+    const nextSearch = params.toString();
+    const cleanedUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    try {
+      window.history.replaceState({}, '', cleanedUrl);
+    } catch {
+      // Ignore history replace errors
+    }
+
+    if (authTokenRef.current) return;
+    const t = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await fetch(buildApiUrl('/api/auth/login'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: inviteEmail }),
+          });
+          const json = (await res.json()) as {
+            token?: string;
+            member?: WorkshopMember;
+            rootOwnerId?: string | null;
+            activatedFromInvite?: boolean;
+            snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+            error?: string;
+          };
+          if (res.ok && json.token && json.member) {
+            authTokenRef.current = json.token;
+            persistAuthToken(json.token);
+            setAuthToken(json.token);
+            setRootOwnerId(json.rootOwnerId ?? (json.member.role === 'OWNER' ? json.member.id : null));
+            if (json.snapshot) {
+              applyServerSnapshot(json.snapshot);
+            }
+            setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+            setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+            setConnectionStatus('online');
+            showToast(
+              json.activatedFromInvite
+                ? `Undangan diterima! Selamat datang, ${json.member.displayName}.`
+                : `Masuk sebagai ${json.member.displayName}`,
+              'success'
+            );
+          } else if (json.error) {
+            showToast(json.error, 'warning');
+          }
+        } catch {
+          // Ignore silent boot auto-login failure
+        }
+      })();
+    }, 150);
+    return () => clearTimeout(t);
+  }, [applyServerSnapshot, buildApiUrl, showToast]);
+
+  // Background Firestore sync & automatic recovery when verified Google session is active
+  useEffect(() => {
+    const user = firebaseUser;
+    if (!user?.email || !user.emailVerified || !state.activeMemberId) {
+      return;
+    }
+
+    let cancelled = false;
+    if (!firestoreHydratedRef.current && isVerifiedOwnerUser(user) && state.orders.length === 0 && authTokenRef.current) {
+      firestoreHydratedRef.current = true;
+      void (async () => {
+        try {
+          const cloudSnap = await fetchWorkshopChunksFromFirestore();
+          if (cancelled || !cloudSnap) return;
+          if (Array.isArray(cloudSnap.orders) && cloudSnap.orders.length > 0 && Array.isArray(cloudSnap.shoes)) {
+            const res = await fetch(buildApiUrl('/api/backup/restore'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authTokenRef.current}`,
+              },
+              body: JSON.stringify({ snapshot: cloudSnap }),
+            });
+            if (res.ok) {
+              const restored = (await res.json()) as { snapshot?: Partial<PersistedState> };
+              if (restored.snapshot) {
+                applyServerSnapshot(restored.snapshot);
+                showToast(`Data (${cloudSnap.orders.length} order) dipulihkan otomatis dari Cloud Firestore.`, 'info');
+              }
+            }
+          }
+        } catch {
+          // Non-blocking Firestore hydration
+        }
+      })();
+    }
+
+    const syncTimer = setTimeout(() => {
+      if (cancelled) return;
+      firestoreSyncRevisionRef.current += 1;
+      if (isVerifiedOwnerUser(user)) {
+        void syncWorkshopDirectoryToFirestore({
+          user,
+          shopName: state.settings.shopName,
+          members: state.members,
+          invites: state.invites,
+        }).catch(() => undefined);
+      }
+      if (state.orders.length > 0 || state.invites.length > 0) {
+        void syncWorkshopSnapshotToFirestore({
+          user,
+          state,
+          revision: firestoreSyncRevisionRef.current,
+        }).catch(() => undefined);
+      }
+    }, 4500);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(syncTimer);
+    };
+  }, [applyServerSnapshot, buildApiUrl, firebaseUser, showToast, state]);
 
   // Authenticated WebSocket subscription + reconnect + focus resync
   useEffect(() => {
@@ -1277,6 +1497,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ok: false, error: err };
         }
         authTokenRef.current = json.token;
+        persistAuthToken(json.token);
         setAuthToken(json.token);
         setOwnerInitialized(true);
         if (json.snapshot) {
@@ -1322,6 +1543,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ok: false, error: err };
         }
         authTokenRef.current = json.token;
+        persistAuthToken(json.token);
         setAuthToken(json.token);
         setRootOwnerId(json.member.role === 'OWNER' ? json.member.id : null);
         if (json.snapshot) {
@@ -1369,6 +1591,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ok: false, error: err };
         }
         authTokenRef.current = json.token;
+        persistAuthToken(json.token);
         setAuthToken(json.token);
         setRootOwnerId(json.rootOwnerId ?? (json.member.role === 'OWNER' ? json.member.id : null));
         if (json.snapshot) {
@@ -1393,6 +1616,75 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [applyServerSnapshot, buildApiUrl, showToast]
   );
 
+  const loginWithGoogleEmail = useCallback(async (): Promise<ActionResult> => {
+    try {
+      const user = await signInWithGoogleEmail();
+      setFirebaseUser(user);
+      firebaseUserRef.current = user;
+      const email = (user.email ?? '').trim().toLowerCase();
+      if (!email) {
+        const err = 'Email Google tidak ditemukan.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      try {
+        await checkAndAcceptFirestoreInvite(user);
+      } catch {
+        // Non-blocking if access doc is bootstrapped or not yet created
+      }
+      const res = await loginWithEmail(email);
+      if (res.ok && isVerifiedOwnerUser(user)) {
+        void syncWorkshopDirectoryToFirestore({
+          user,
+          shopName: stateRef.current.settings.shopName,
+          members: stateRef.current.members,
+          invites: stateRef.current.invites,
+        }).catch(() => undefined);
+      }
+      return res;
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.includes('popup-closed-by-user')
+          ? 'Login Google dibatalkan.'
+          : err instanceof Error
+            ? err.message
+            : 'Gagal masuk dengan Google Email.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  }, [loginWithEmail, showToast]);
+
+  const syncCloudFirestoreNow = useCallback(async (): Promise<ActionResult> => {
+    const user = firebaseUserRef.current;
+    if (!user?.email || !user.emailVerified) {
+      const err = 'Masuk dengan Google (Email) terlebih dahulu untuk menyinkronkan Cloud Firestore.';
+      showToast(err, 'warning');
+      return { ok: false, error: err };
+    }
+    try {
+      firestoreSyncRevisionRef.current += 1;
+      if (isVerifiedOwnerUser(user)) {
+        await syncWorkshopDirectoryToFirestore({
+          user,
+          shopName: stateRef.current.settings.shopName,
+          members: stateRef.current.members,
+          invites: stateRef.current.invites,
+        });
+      }
+      await syncWorkshopSnapshotToFirestore({
+        user,
+        state: stateRef.current,
+        revision: firestoreSyncRevisionRef.current,
+      });
+      showToast('Data workshop berhasil disinkronkan ke Cloud Firestore.', 'success');
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan ke Cloud Firestore.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  }, [showToast]);
+
   const switchAccountAsOwner = useCallback(
     async (targetMemberId: string): Promise<ActionResult> => {
       const res = await apiRequest<{
@@ -1408,6 +1700,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: res.error };
       }
       authTokenRef.current = res.data.token;
+      persistAuthToken(res.data.token);
       setAuthToken(res.data.token);
       if (res.data.rootOwnerId !== undefined) {
         setRootOwnerId(res.data.rootOwnerId);
@@ -1435,6 +1728,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => undefined);
+    }
+    if (firebaseUserRef.current) {
+      void signOutFirebaseAuth().catch(() => undefined);
     }
     clearSessionState();
     void fetchPublicAccounts();
@@ -3057,6 +3353,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setupInitialOwnerPin,
     loginAsMember,
     loginWithEmail,
+    loginWithGoogleEmail,
+    firebaseUserEmail: firebaseUser?.email ?? null,
+    syncCloudFirestoreNow,
     switchAccountAsOwner,
     returnToOwnerAccount,
     logout,

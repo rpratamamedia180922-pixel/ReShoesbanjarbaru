@@ -1,5 +1,6 @@
 import React from 'react';
 import { AppShell } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ArchiveScreen } from './screens/ArchiveScreen';
 import { AuditAndProfileScreen } from './screens/AuditAndProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
@@ -79,8 +80,10 @@ const ReShoesRouter: React.FC = () => {
 
 export default function App() {
   return (
-    <ReShoesProvider>
-      <ReShoesRouter />
-    </ReShoesProvider>
+    <ErrorBoundary>
+      <ReShoesProvider>
+        <ReShoesRouter />
+      </ReShoesProvider>
+    </ErrorBoundary>
   );
 }

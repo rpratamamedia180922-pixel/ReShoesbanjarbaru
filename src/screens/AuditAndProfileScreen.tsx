@@ -48,6 +48,7 @@ import {
 } from '../store/ReShoesContext';
 import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod, WorkshopMember } from '../types/models';
 import { formatDateTime } from '../utils/formatters';
+import { CURRENT_SHARED_SERVER_URL } from '../utils/serverUrl';
 
 export const AuditAndProfileScreen: React.FC = () => {
   const {
@@ -81,8 +82,25 @@ export const AuditAndProfileScreen: React.FC = () => {
     resetServerUrl,
     testServerConnection,
     connectionStatus,
+    firebaseUserEmail,
+    loginWithGoogleEmail,
+    syncCloudFirestoreNow,
     showToast,
   } = useReShoes();
+
+  const copyInviteWebLink = async (email: string) => {
+    const base =
+      !isStandaloneApp && typeof window !== 'undefined' && window.location.origin.startsWith('http')
+        ? window.location.origin
+        : serverUrl || CURRENT_SHARED_SERVER_URL;
+    const link = `${base.replace(/\/+$/, '')}/?email=${encodeURIComponent(email.trim().toLowerCase())}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast(`Link login web untuk ${email} disalin.`, 'success');
+    } catch {
+      showToast(`Link login: ${link}`, 'info');
+    }
+  };
 
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
   const [testingConn, setTestingConn] = useState(false);
@@ -624,6 +642,15 @@ export const AuditAndProfileScreen: React.FC = () => {
                           Edit
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => void copyInviteWebLink(m.email)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                        title="Salin link login langsung di Web untuk email ini"
+                      >
+                        <Copy className="h-3 w-3" />
+                        Link Web
+                      </button>
                       {isOwner && m.id !== activeMember?.id && (
                         <>
                           <button
@@ -672,14 +699,24 @@ export const AuditAndProfileScreen: React.FC = () => {
                         <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{inv.email}</div>
                       </div>
                       {isOwner && (
-                        <button
-                          type="button"
-                          onClick={() => void revokeEmailInvite(inv.id)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--error)]"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Batalkan
-                        </button>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void copyInviteWebLink(inv.email)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-primary)]"
+                          >
+                            <Copy className="h-3 w-3" />
+                            Salin Link Login
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void revokeEmailInvite(inv.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--error)]"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Batalkan
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -950,6 +987,37 @@ export const AuditAndProfileScreen: React.FC = () => {
                 <RefreshCw className={`h-3.5 w-3.5 ${loadingDbInfo ? 'animate-spin' : ''}`} />
                 Periksa DB
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5">
+              <div className="flex items-center gap-2">
+                <Cloud className="h-4 w-4 text-[var(--brand-gold)]" />
+                <div>
+                  <div className="font-bold">
+                    Cloud Web Firestore {firebaseUserEmail ? `(${firebaseUserEmail})` : '(Belum Terhubung)'}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Menyinkronkan undangan email dan data workshop ke Cloud Firestore secara real-time.
+                  </div>
+                </div>
+              </div>
+              {firebaseUserEmail ? (
+                <button
+                  type="button"
+                  onClick={() => void syncCloudFirestoreNow()}
+                  className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-inverted)]"
+                >
+                  Sinkronkan Cloud
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void loginWithGoogleEmail()}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-1.5 text-[11px] font-bold"
+                >
+                  Hubungkan Google
+                </button>
+              )}
             </div>
 
             {dbInfo && (

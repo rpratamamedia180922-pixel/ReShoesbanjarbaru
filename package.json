@@ -7,7 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit && eslint src server server.ts",
-    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts",
+    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts firestore.rules.test.ts",
     "build:apk": "node scripts/build-android-apk.mjs",
     "start": "NODE_ENV=production tsx server.ts"
   },
@@ -36,6 +36,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.1"
+    "@electric-sql/pglite": "^0.6.1",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2"
   }
 }

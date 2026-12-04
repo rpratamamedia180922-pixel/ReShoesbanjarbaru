@@ -831,6 +831,20 @@ test('Test J: Server URL normalization, legacy Cloud Run URL migration & /api/he
   assert.ok(msgLan.includes('HTTP 404 pada /api/health'));
 });
 
+test('Test K: Direct web email login supports both bootstrap Owner email and project Owner Google email', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const bootstrapOwner = engine.authenticateWithEmail('shoesre7@gmail.com');
+    assert.equal(bootstrapOwner.member.role, 'OWNER');
+
+    const projectOwner = engine.authenticateWithEmail('rpratamamedia180922@gmail.com');
+    assert.equal(projectOwner.member.role, 'OWNER');
+    assert.equal(projectOwner.member.id, bootstrapOwner.member.id);
+  } finally {
+    engine.close();
+  }
+});
+
 
 
 
