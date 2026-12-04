@@ -329,16 +329,33 @@ export const INVENTORY_MOVEMENT_LABELS: Record<InventoryMovementType, string> = 
   ADJUSTMENT: 'Penyesuaian Stok',
 };
 
-export type PrinterConnectionType = 'BROWSER_PRINT' | 'THERMAL_BRIDGE';
+export type PrinterConnectionType =
+  | 'BLUETOOTH_ESCPOS'
+  | 'USB_ESCPOS'
+  | 'SERIAL_ESCPOS'
+  | 'BROWSER_PRINT'
+  | 'THERMAL_BRIDGE';
 
 export const PRINTER_CONNECTION_LABELS: Record<PrinterConnectionType, { label: string; description: string }> = {
+  BLUETOOTH_ESCPOS: {
+    label: 'Bluetooth Thermal Langsung (ESC/POS 58mm/80mm)',
+    description: 'Hubungkan langsung dari tombol Cetak ke printer thermal Bluetooth via Web Bluetooth',
+  },
+  USB_ESCPOS: {
+    label: 'USB Thermal Langsung (ESC/POS WebUSB)',
+    description: 'Kirim perintah ESC/POS langsung ke printer thermal USB tanpa dialog cetak browser',
+  },
+  SERIAL_ESCPOS: {
+    label: 'Serial / COM Thermal (Web Serial)',
+    description: 'Koneksi langsung port serial/USB-to-Serial untuk printer thermal 58mm/80mm',
+  },
   BROWSER_PRINT: {
-    label: 'Cetak Sistem / Browser Print (Wi-Fi / LAN / USB / PDF)',
+    label: 'Cetak Sistem / Browser Print (Wi-Fi / LAN / PDF)',
     description: 'Menggunakan dialog cetak browser/sistem dengan layout thermal 58mm/80mm siap cetak atau simpan PDF',
   },
   THERMAL_BRIDGE: {
-    label: 'Printer Thermal ESC/POS (58mm/80mm)',
-    description: 'Layout teks & ESC/POS ringkas untuk printer thermal atau jembatan cetak lokal',
+    label: 'Auto Thermal ESC/POS + Fallback Browser',
+    description: 'Otomatis cetak ke printer thermal yang terhubung, atau fallback ke dialog cetak bila belum dipasangkan',
   },
 };
 
@@ -415,6 +432,7 @@ export interface WorkshopInvite {
   role: AppRole;
   slotCode: string;
   linkedTechnicianId?: string | null;
+  status?: 'PENDING' | 'ACCEPTED' | 'REVOKED';
   active: boolean;
   claimedByUid?: string | null;
   createdByUid: string;

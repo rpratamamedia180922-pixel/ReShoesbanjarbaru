@@ -33,9 +33,10 @@ import {
   PartnerType,
 } from '../types/models';
 import { buildPartnerDocumentText, formatDateTime, formatRupiah, generateId } from '../utils/formatters';
+import { printDocumentWithThermalSupport } from '../services/thermalPrinter';
 
 export const PartnersScreen: React.FC = () => {
-  const { state, activeMember, upsertPartner, deletePartner } = useReShoes();
+  const { state, activeMember, upsertPartner, deletePartner, showToast } = useReShoes();
 
   const [tab, setTab] = useState<'PARTNERS' | 'ORDERS' | 'SHOES'>('PARTNERS');
   const [search, setSearch] = useState('');
@@ -674,6 +675,9 @@ export const PartnersScreen: React.FC = () => {
         open={Boolean(printDoc)}
         onClose={() => setPrintDoc(null)}
         title={printDoc ? `${printDoc.docType} Mitra • ${printDoc.order.orderNumber}` : ''}
+        plainText={docText}
+        printerSettings={state.printerSettings}
+        onPrintStatus={(msg, tone) => showToast(msg, tone)}
       >
         {printDoc && (
           <div className="space-y-4">
@@ -699,11 +703,18 @@ export const PartnersScreen: React.FC = () => {
             <div className="no-print flex justify-end">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() =>
+                  void printDocumentWithThermalSupport({
+                    plainText: docText,
+                    printerSettings: state.printerSettings,
+                    forceDirectThermal: true,
+                    onStatus: (msg, tone) => showToast(msg, tone),
+                  })
+                }
                 className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white"
               >
                 <Printer className="h-4 w-4" />
-                Cetak {printDoc.docType}
+                Cetak Thermal {printDoc.docType}
               </button>
             </div>
           </div>

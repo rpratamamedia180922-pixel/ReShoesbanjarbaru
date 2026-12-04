@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Edit3, MessageCircle, Printer, Save } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Bluetooth, CheckCircle2, Edit3, MessageCircle, Printer, Save, Usb, Cable, Unplug } from 'lucide-react';
 import {
   EmptyStateCard,
   FilterChipRow,
@@ -27,6 +27,14 @@ import {
   normalizePhoneNumber,
   renderWaTemplate,
 } from '../utils/formatters';
+import {
+  connectThermalPrinter,
+  disconnectThermalPrinter,
+  getThermalPrinterStatus,
+  printDocumentWithThermalSupport,
+  subscribeThermalPrinterStatus,
+  ThermalTransport,
+} from '../services/thermalPrinter';
 
 export const PosPrinterWhatsAppScreen: React.FC = () => {
   const {
@@ -43,6 +51,14 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
   const [printerDraft, setPrinterDraft] = useState<PrinterReceiptSettings>(state.printerSettings);
   const [testPrintOpen, setTestPrintOpen] = useState(false);
   const [editingTpl, setEditingTpl] = useState<WhatsAppTemplate | null>(null);
+  const [thermalStatus, setThermalStatus] = useState(() => getThermalPrinterStatus());
+  const [connectingTransport, setConnectingTransport] = useState<ThermalTransport | null>(null);
+
+  useEffect(() => {
+    return subscribeThermalPrinterStatus(() => {
+      setThermalStatus(getThermalPrinterStatus());
+    });
+  }, []);
 
   const [renderNow] = useState(() => Date.now());
 
@@ -268,14 +284,111 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
               </label>
             </div>
 
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold">Koneksi Perangkat Printer Thermal</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {thermalStatus.connected
+                      ? `Terhubung ke ${thermalStatus.deviceName} (${thermalStatus.transport})`
+                      : 'Belum dipasangkan — klik salah satu metode di bawah atau langsung tekan Cetak.'}
+                  </div>
+                </div>
+                {thermalStatus.connected ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void disconnectThermalPrinter().then(() => {
+                        showToast('Koneksi printer thermal diputuskan.', 'info');
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-1.5 text-[11px] font-bold text-[var(--error)]"
+                  >
+                    <Unplug className="h-3.5 w-3.5" />
+                    Putuskan
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { mode: 'BLUETOOTH' as const, label: 'Bluetooth', icon: Bluetooth, supported: thermalStatus.capabilities.bluetooth },
+                        { mode: 'USB' as const, label: 'USB', icon: Usb, supported: thermalStatus.capabilities.usb },
+                        { mode: 'SERIAL' as const, label: 'Serial/COM', icon: Cable, supported: thermalStatus.capabilities.serial },
+                      ]
+                    ).map((opt) => {
+                      const Icon = opt.icon;
+                      return (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          disabled={connectingTransport !== null}
+                          onClick={async () => {
+                            setConnectingTransport(opt.mode);
+                            const res = await connectThermalPrinter(opt.mode);
+                            setConnectingTransport(null);
+                            if (res.ok) {
+                              const nextType: PrinterConnectionType =
+                                opt.mode === 'USB'
+                                  ? 'USB_ESCPOS'
+                                  : opt.mode === 'SERIAL'
+                                    ? 'SERIAL_ESCPOS'
+                                    : 'BLUETOOTH_ESCPOS';
+                              const updated = {
+                                ...printerDraft,
+                                connectionType: nextType,
+                                printerDeviceLabel: res.deviceName || printerDraft.printerDeviceLabel,
+                              };
+                              setPrinterDraft(updated);
+                              savePrinterSettings(updated);
+                              showToast(`Printer thermal terhubung: ${res.deviceName}`, 'success');
+                            } else if (res.error) {
+                              showToast(res.error, 'warning');
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
+                            opt.supported
+                              ? 'border-[var(--border-strong)] bg-[var(--surface-primary)] text-[var(--text-primary)] hover:border-[var(--primary)]'
+                              : 'border-[var(--border-default)] text-[var(--text-muted)] opacity-75'
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5" />
+                          {connectingTransport === opt.mode ? 'Menghubungkan...' : opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
             <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
+              <button
+                type="button"
+                onClick={() =>
+                  void printDocumentWithThermalSupport({
+                    plainText: buildPlainTextReceipt(
+                      sampleOrder,
+                      sampleShoes,
+                      printerDraft,
+                      activeMember?.displayName ?? 'Admin'
+                    ),
+                    printerSettings: printerDraft,
+                    forceDirectThermal: true,
+                    onStatus: (msg, tone) => showToast(msg, tone),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-secondary)] px-3.5 py-2 text-xs font-bold"
+              >
+                <Bluetooth className="h-4 w-4 text-[var(--info)]" />
+                Cetak Langsung Thermal
+              </button>
               <button
                 type="button"
                 onClick={() => setTestPrintOpen(true)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] px-3.5 py-2 text-xs font-bold"
               >
                 <Printer className="h-4 w-4" />
-                Test Print Nota
+                Preview &amp; Test Print
               </button>
               <button
                 type="button"
@@ -481,6 +594,14 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
         open={testPrintOpen}
         onClose={() => setTestPrintOpen(false)}
         title="Test Cetak Nota Thermal"
+        plainText={buildPlainTextReceipt(
+          sampleOrder,
+          sampleShoes,
+          printerDraft,
+          activeMember?.displayName ?? 'Admin'
+        )}
+        printerSettings={printerDraft}
+        onPrintStatus={(msg, tone) => showToast(msg, tone)}
       >
         <div className="mx-auto max-w-[320px] rounded-xl border border-slate-300 bg-white p-4 font-mono text-[11px] text-slate-900">
           <pre className="whitespace-pre-wrap break-words leading-relaxed">

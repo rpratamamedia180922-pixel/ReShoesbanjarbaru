@@ -41,6 +41,7 @@ const revokedTokenIds = new Set<string>();
 interface SessionPayload {
   memberId: string;
   role: string;
+  rootOwnerId?: string;
   jti: string;
   exp: number;
 }
@@ -49,10 +50,12 @@ interface AuthenticatedRequest extends Request {
   authSession?: SessionPayload;
 }
 
-function createSessionToken(member: { id: string; role: string }): string {
+function createSessionToken(member: { id: string; role: string }, rootOwnerId?: string): string {
+  const effectiveRootOwnerId = rootOwnerId ?? (member.role === 'OWNER' ? member.id : undefined);
   const payload: SessionPayload = {
     memberId: member.id,
     role: member.role,
+    ...(effectiveRootOwnerId ? { rootOwnerId: effectiveRootOwnerId } : {}),
     jti: randomBytes(12).toString('hex'),
     exp: Date.now() + SESSION_TTL_MS,
   };
@@ -78,9 +81,16 @@ function verifySessionToken(token?: string | null): SessionPayload | null {
     if (!parsed.memberId || !parsed.exp || parsed.exp <= Date.now()) return null;
     if (parsed.jti && revokedTokenIds.has(parsed.jti)) return null;
     const { accounts } = queueEngine.getPublicAccounts();
-    const activeMember = accounts.find((m) => m.id === parsed.memberId && m.active);
-    if (!activeMember) return null;
-    return { ...parsed, role: activeMember.role };
+    const rootOwnerActive = parsed.rootOwnerId
+      ? accounts.some((m) => m.id === parsed.rootOwnerId && m.role === 'OWNER' && m.active)
+      : false;
+    const targetMember = accounts.find((m) => m.id === parsed.memberId && (m.active || rootOwnerActive));
+    if (!targetMember) return null;
+    return {
+      ...parsed,
+      role: targetMember.role,
+      rootOwnerId: rootOwnerActive ? parsed.rootOwnerId : targetMember.role === 'OWNER' ? targetMember.id : undefined,
+    };
   } catch {
     return null;
   }
@@ -258,7 +268,7 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const session = verifySessionToken(token);
   if (!session) {
     res.status(401).json({
-      error: 'Sesi login tidak valid atau telah berakhir. Silakan login kembali dengan PIN.',
+      error: 'Sesi login tidak valid atau telah berakhir. Silakan login kembali dengan Email.',
       code: 'UNAUTHORIZED',
     });
     return;
@@ -293,10 +303,34 @@ app.post('/api/auth/setup-owner-pin', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   try {
-    const { memberId, pin } = (req.body as { memberId?: string; pin?: string }) ?? {};
+    const { email, memberId, pin } = (req.body as { email?: string; memberId?: string; pin?: string }) ?? {};
+    if (email && String(email).trim()) {
+      const result = queueEngine.authenticateWithEmail(String(email));
+      const rootOwnerId = result.member.role === 'OWNER' ? result.member.id : undefined;
+      const token = createSessionToken(result.member, rootOwnerId);
+      if (result.activatedFromInvite) {
+        broadcastSnapshot('member:invite_accepted', result.snapshot);
+      }
+      res.json({
+        token,
+        member: result.member,
+        rootOwnerId: rootOwnerId ?? null,
+        isOwnerImpersonating: false,
+        activatedFromInvite: result.activatedFromInvite,
+        snapshot: result.snapshot,
+      });
+      return;
+    }
     const result = queueEngine.authenticateWithPin(String(memberId ?? ''), String(pin ?? ''));
-    const token = createSessionToken(result.member);
-    res.json({ token, member: result.member, snapshot: result.snapshot });
+    const rootOwnerId = result.member.role === 'OWNER' ? result.member.id : undefined;
+    const token = createSessionToken(result.member, rootOwnerId);
+    res.json({
+      token,
+      member: result.member,
+      rootOwnerId: rootOwnerId ?? null,
+      isOwnerImpersonating: false,
+      snapshot: result.snapshot,
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -317,14 +351,41 @@ app.use('/api', (req, res, next) => {
 
 app.get('/api/auth/session', (req, res) => {
   try {
-    const actorId = actorIdFromReq(req);
+    const session = (req as AuthenticatedRequest).authSession;
+    const actorId = session?.memberId;
     const snapshot = queueEngine.getFullSnapshot();
-    const member = snapshot.members.find((m) => m.id === actorId && m.active);
+    const member = snapshot.members.find((m) => m.id === actorId && (m.active || Boolean(session?.rootOwnerId)));
     if (!member) {
       res.status(401).json({ error: 'Sesi tidak ditemukan.', code: 'UNAUTHORIZED' });
       return;
     }
-    res.json({ member, snapshot });
+    const rootOwnerId = session?.rootOwnerId ?? (member.role === 'OWNER' ? member.id : null);
+    res.json({
+      member,
+      rootOwnerId,
+      isOwnerImpersonating: Boolean(rootOwnerId && member.id !== rootOwnerId),
+      snapshot,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/auth/switch-user', (req, res) => {
+  try {
+    const session = (req as AuthenticatedRequest).authSession;
+    const rootOwnerId = session?.rootOwnerId ?? (session?.role === 'OWNER' ? session.memberId : undefined);
+    const { targetMemberId } = (req.body as { targetMemberId?: string }) ?? {};
+    const result = queueEngine.switchMemberForOwner(rootOwnerId, String(targetMemberId ?? ''));
+    const nextToken = createSessionToken(result.member, rootOwnerId);
+    broadcastSnapshot('member:switched', result.snapshot);
+    res.json({
+      token: nextToken,
+      member: result.member,
+      rootOwnerId: rootOwnerId ?? null,
+      isOwnerImpersonating: Boolean(rootOwnerId && result.member.id !== rootOwnerId),
+      snapshot: result.snapshot,
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -334,6 +395,26 @@ app.post('/api/auth/logout', (req, res) => {
   const jti = (req as AuthenticatedRequest).authSession?.jti;
   if (jti) revokedTokenIds.add(jti);
   res.json({ ok: true });
+});
+
+app.post('/api/invites', (req, res) => {
+  try {
+    const snapshot = queueEngine.createEmailInvite(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('member:invited', snapshot);
+    res.status(201).json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/invites/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.revokeEmailInvite(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('member:invite_revoked', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
 });
 
 app.post('/api/members', (req, res) => {
@@ -992,6 +1073,42 @@ app.post('/api/payroll/payment', (req, res) => {
   try {
     const snapshot = queueEngine.recordPayrollPayment(actorIdFromReq(req), req.body);
     broadcastSnapshot('payroll:payment', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/payroll/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.updatePayrollEntry(actorIdFromReq(req), {
+      payrollId: req.params.id,
+      ...(req.body ?? {}),
+    });
+    broadcastSnapshot('payroll:updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/earnings/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.updateTechnicianEarning(actorIdFromReq(req), {
+      earningId: req.params.id,
+      ...(req.body ?? {}),
+    });
+    broadcastSnapshot('payroll:earning_updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/payroll/reset', (req, res) => {
+  try {
+    const snapshot = queueEngine.resetPayroll(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('payroll:reset', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);

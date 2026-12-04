@@ -48,10 +48,32 @@ import {
 } from '../types/models';
 import {
   compressImageFileToDataUrl,
+  DeadlineUrgency,
   formatDateTime,
+  formatLiveCountdown,
   formatRupiah,
   formatShortDate,
 } from '../utils/formatters';
+
+function getQueueCardBackgroundClass(params: {
+  urgency: DeadlineUrgency;
+  isRework: boolean;
+  isHeld: boolean;
+  isHighlighted: boolean;
+}): string {
+  const { urgency, isRework, isHeld, isHighlighted } = params;
+  const ring = isHighlighted ? 'ring-2 ring-[var(--brand-gold)]' : '';
+  if (isRework || urgency === 'OVERDUE' || urgency === 'CRITICAL') {
+    return `${ring} !bg-red-500/[0.11] border-red-500/60 dark:!bg-red-950/40`;
+  }
+  if (isHeld || urgency === 'ON_HOLD') {
+    return `${ring} !bg-sky-500/[0.11] border-sky-500/50 dark:!bg-sky-950/35`;
+  }
+  if (urgency === 'WARNING') {
+    return `${ring} !bg-amber-500/[0.11] border-amber-500/55 dark:!bg-amber-950/35`;
+  }
+  return `${ring} !bg-emerald-500/[0.06] border-emerald-500/30 dark:!bg-emerald-950/20`;
+}
 
 type QueueScopeFilter = 'ALL' | 'READY' | 'MINE' | 'REWORK' | 'HELD';
 
@@ -390,8 +412,8 @@ export const ProductionQueueScreen: React.FC = () => {
   return (
     <div className="space-y-4">
       <SectionHeader
-        title="ANTREAN FIFO TEKNISI"
-        subtitle="Urutan kerja berjenjang (RSQ), klaim tahap FIFO, SLA deadline, dan pengajuan Hold"
+        title="ANTREAN PRODUKSI TEKNISI (BATCH 5 PASANG)"
+        subtitle="Urutan kerja berjenjang (RSQ) terbuka maks. 5 pasang per tahap, SLA deadline berwarna, dan pengajuan Hold"
         action={
           <div className="flex flex-wrap items-center gap-2">
             {activeTechnician && (
@@ -538,18 +560,25 @@ export const ProductionQueueScreen: React.FC = () => {
                   ) ?? null
                 : null;
 
+            const countdown = formatLiveCountdown(
+              shoe.deadlineMillis,
+              nowTick,
+              shoe.queueStatus,
+              state.settings.deadlineWarningHours,
+              state.settings.deadlineCriticalHours,
+              shoe.status === 'COMPLETED'
+            );
+            const cardToneClass = getQueueCardBackgroundClass({
+              urgency: countdown.urgency,
+              isRework: activeTask?.status === 'REWORK' || shoe.status === 'REWORK',
+              isHeld,
+              isHighlighted,
+            });
+
             return (
               <ReShoesCard
                 key={shoe.id}
-                className={`space-y-2.5 p-3 sm:p-3.5 ${
-                  isHighlighted
-                    ? 'ring-2 ring-[var(--brand-gold)]'
-                    : activeTask?.status === 'READY' && !isHeld
-                      ? 'border-[var(--info)]/60'
-                      : isHeld || activeTask?.status === 'REWORK'
-                        ? 'border-[var(--error)]/50'
-                        : ''
-                }`}
+                className={`space-y-2.5 p-3 transition-colors sm:p-3.5 ${cardToneClass}`}
               >
                 {/* Compact Header */}
                 <div className="flex items-start justify-between gap-2.5">
@@ -752,7 +781,7 @@ export const ProductionQueueScreen: React.FC = () => {
                       {(activeTask.status === 'WAITING' || activeTask.status === 'LOCKED') && (
                         <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-muted)] sm:w-auto">
                           <Lock className="h-3 w-3 shrink-0" />
-                          <span>{activeTask.status === 'WAITING' ? 'Menunggu Giliran' : 'Tahap Terkunci'}</span>
+                          <span>{activeTask.status === 'WAITING' ? 'Menunggu Batch (5 Pasang)' : 'Tahap Terkunci'}</span>
                         </div>
                       )}
 

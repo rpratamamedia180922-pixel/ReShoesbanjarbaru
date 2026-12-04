@@ -6,11 +6,11 @@ import {
   Copy,
   Database,
   Download,
-  Eye,
-  EyeOff,
+  Edit3,
   History,
-  KeyRound,
+  LogIn,
   LogOut,
+  Mail,
   Monitor,
   Moon,
   Plus,
@@ -55,10 +55,13 @@ export const AuditAndProfileScreen: React.FC = () => {
     activeMember,
     isOwner,
     isManager,
+    canUseOwnerSwitch,
+    switchAccountAsOwner,
     setAppearanceMode,
     logout,
-    setMemberPin,
     createWorkshopMember,
+    createEmailInvite,
+    revokeEmailInvite,
     toggleMemberActive,
     deleteMember,
     updateSystemSettings,
@@ -89,14 +92,15 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [inviteName, setInviteName] = useState('');
   const [inviteRole, setInviteRole] = useState<AppRole>('TECHNICIAN');
   const [inviteSlot, setInviteSlot] = useState('TEK-05');
-  const [invitePin, setInvitePin] = useState('');
   const [inviteTechId, setInviteTechId] = useState('');
 
-  const [pinTarget, setPinTarget] = useState<WorkshopMember | null>(null);
-  const [newPinValue, setNewPinValue] = useState('');
-  const [confirmNewPinValue, setConfirmNewPinValue] = useState('');
-  const [showModalPin, setShowModalPin] = useState(false);
-  const [savingPin, setSavingPin] = useState(false);
+  const [editMemberTarget, setEditMemberTarget] = useState<WorkshopMember | null>(null);
+  const [editMemberName, setEditMemberName] = useState('');
+  const [editMemberEmail, setEditMemberEmail] = useState('');
+  const [editMemberRole, setEditMemberRole] = useState<AppRole>('TECHNICIAN');
+  const [editMemberSlot, setEditMemberSlot] = useState('');
+  const [editMemberTechId, setEditMemberTechId] = useState('');
+  const [savingMember, setSavingMember] = useState(false);
 
   const [dbInfo, setDbInfo] = useState<DatabasePersistenceInfo | null>(null);
   const [loadingDbInfo, setLoadingDbInfo] = useState(false);
@@ -392,51 +396,46 @@ export const AuditAndProfileScreen: React.FC = () => {
     setSettingsDraft({});
   };
 
-  const handleCreateMember = async (e: React.FormEvent) => {
+  const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteName.trim() || !inviteEmail.trim()) {
-      showToast('Nama tampilan dan email wajib diisi.', 'warning');
+    if (!inviteName.trim() || !inviteEmail.trim() || !inviteEmail.includes('@')) {
+      showToast('Nama tampilan dan email valid wajib diisi.', 'warning');
       return;
     }
-    if (!/^\d{4,8}$/.test(invitePin.trim())) {
-      showToast('PIN akun baru wajib 4–8 digit angka.', 'warning');
-      return;
-    }
-    const res = await createWorkshopMember({
-      email: inviteEmail,
-      displayName: inviteName,
+    const res = await createEmailInvite({
+      email: inviteEmail.trim(),
+      displayName: inviteName.trim(),
       role: inviteRole,
-      slotCode: inviteSlot || (inviteRole === 'ADMIN' ? 'ADM-01' : 'TEK-05'),
+      slotCode: inviteSlot.trim() || (inviteRole === 'ADMIN' ? 'ADM-01' : 'TEK-05'),
       linkedTechnicianId: inviteTechId || null,
-      pin: invitePin.trim(),
     });
     if (!res.ok) return;
     setInviteOpen(false);
     setInviteEmail('');
     setInviteName('');
-    setInvitePin('');
+    setInviteTechId('');
   };
 
-  const handleSaveMemberPin = async (e: React.FormEvent) => {
+  const handleSaveEditedMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pinTarget) return;
-    const cleaned = newPinValue.trim();
-    if (!/^\d{4,8}$/.test(cleaned)) {
-      showToast('PIN wajib terdiri dari 4–8 digit angka.', 'warning');
+    if (!editMemberTarget) return;
+    if (!editMemberName.trim() || !editMemberEmail.trim() || !editMemberEmail.includes('@')) {
+      showToast('Nama tampilan dan email valid wajib diisi.', 'warning');
       return;
     }
-    if (cleaned !== confirmNewPinValue.trim()) {
-      showToast('Konfirmasi PIN tidak cocok.', 'warning');
-      return;
-    }
-    setSavingPin(true);
-    const res = await setMemberPin(pinTarget.id, cleaned);
-    setSavingPin(false);
+    setSavingMember(true);
+    const res = await createWorkshopMember({
+      id: editMemberTarget.id,
+      email: editMemberEmail.trim(),
+      displayName: editMemberName.trim(),
+      role: editMemberRole,
+      slotCode: editMemberSlot.trim() || editMemberTarget.slotCode,
+      linkedTechnicianId: editMemberTechId || null,
+      active: editMemberTarget.active,
+    });
+    setSavingMember(false);
     if (res.ok) {
-      setPinTarget(null);
-      setNewPinValue('');
-      setConfirmNewPinValue('');
-      setShowModalPin(false);
+      setEditMemberTarget(null);
     }
   };
 
@@ -495,7 +494,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">{activeMember?.email}</p>
                 <p className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                  Slot: {activeMember?.slotCode} • {activeMember?.hasPin ? 'PIN Terlindungi' : 'PIN Belum Diatur'}
+                  Slot: {activeMember?.slotCode} • Login Email Terverifikasi
                 </p>
               </div>
             </div>
@@ -571,7 +570,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)] disabled:opacity-40"
                 >
                   <UserPlus className="h-3.5 w-3.5" />
-                  Tambah Akun
+                  Undang via Email
                 </button>
               )}
             </div>
@@ -587,34 +586,44 @@ export const AuditAndProfileScreen: React.FC = () => {
                       <span className="font-bold">{m.displayName}</span>
                       <StatusBadge label={m.slotCode} tone="neutral" />
                       <StatusBadge label={APP_ROLE_LABELS[m.role]} tone={m.role === 'OWNER' ? 'gold' : 'info'} />
-                      {m.hasPin ? (
-                        <StatusBadge label="PIN Aktif" tone="success" />
-                      ) : (
-                        <StatusBadge label="Belum Diatur" tone="warning" />
-                      )}
-                      {!m.active && <StatusBadge label="Nonaktif" tone="error" />}
+                      <StatusBadge label={m.active ? 'Aktif' : 'Nonaktif'} tone={m.active ? 'success' : 'error'} />
                     </div>
-                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      {m.email}
-                      {m.pinUpdatedAt ? ` · PIN diperbarui ${formatDateTime(m.pinUpdatedAt)}` : ''}
+                    <div className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                      <Mail className="h-3 w-3 shrink-0" />
+                      <span>{m.email}</span>
                     </div>
                   </div>
-                  {isOwner && (
+                  {(isOwner || canUseOwnerSwitch) && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPinTarget(m);
-                          setNewPinValue('');
-                          setConfirmNewPinValue('');
-                          setShowModalPin(false);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--brand-gold)] hover:opacity-90"
-                      >
-                        <KeyRound className="h-3 w-3" />
-                        {m.hasPin ? 'Ubah PIN' : 'Atur PIN'}
-                      </button>
-                      {m.id !== activeMember?.id && (
+                      {canUseOwnerSwitch && m.id !== activeMember?.id && (
+                        <button
+                          type="button"
+                          onClick={() => void switchAccountAsOwner(m.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#E5B339] px-2.5 py-1 text-[11px] font-extrabold text-[#101C28] hover:opacity-90"
+                          title="Owner dapat masuk ke user mana pun tanpa halangan"
+                        >
+                          <LogIn className="h-3 w-3" />
+                          Masuk Akun
+                        </button>
+                      )}
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditMemberTarget(m);
+                            setEditMemberName(m.displayName);
+                            setEditMemberEmail(m.email);
+                            setEditMemberRole(m.role);
+                            setEditMemberSlot(m.slotCode);
+                            setEditMemberTechId(m.linkedTechnicianId ?? '');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-primary)] hover:opacity-90"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          Edit
+                        </button>
+                      )}
+                      {isOwner && m.id !== activeMember?.id && (
                         <>
                           <button
                             type="button"
@@ -638,6 +647,43 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
               ))}
             </div>
+
+            {/* Active Email Invites */}
+            {state.invites.filter((inv) => inv.status === 'PENDING' || !inv.status).length > 0 && (
+              <div className="space-y-2 border-t border-[var(--divider-subtle)] pt-3">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                  Undangan Email Menunggu Login ({state.invites.filter((inv) => inv.status === 'PENDING' || !inv.status).length})
+                </div>
+                {state.invites
+                  .filter((inv) => inv.status === 'PENDING' || !inv.status)
+                  .map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--brand-gold)]/35 bg-[var(--primary-tint)]/20 px-3 py-2 text-xs"
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold">{inv.displayName}</span>
+                          <StatusBadge label={inv.slotCode} tone="neutral" />
+                          <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="gold" />
+                          <StatusBadge label="Pending Invite" tone="warning" />
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{inv.email}</div>
+                      </div>
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={() => void revokeEmailInvite(inv.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--error)]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Batalkan
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
           </ReShoesCard>
 
           <ReShoesCard>
@@ -750,7 +796,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                   checked={autoBackupSupabase}
                   onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoBackupSupabase: e.target.checked }))}
                 />
-                <span>Auto-backup data order &amp; PIN ke Supabase secara berkala dan sebelum update aplikasi</span>
+                <span>Auto-backup data order &amp; akun ke Supabase secara berkala dan sebelum update aplikasi</span>
               </label>
               <div className="flex justify-end pt-1">
                 <button
@@ -879,7 +925,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                     />
                   </div>
                   <p className="mt-0.5 text-[var(--text-secondary)]">
-                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan PIN tetap utuh.
+                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan akun tetap utuh.
                   </p>
                 </div>
               </div>
@@ -1171,14 +1217,15 @@ export const AuditAndProfileScreen: React.FC = () => {
         />
       </div>
 
-      {/* Add Member Modal */}
+      {/* Invite Member via Email Modal */}
       <ModalDialog
         open={inviteOpen}
         onClose={() => setInviteOpen(false)}
-        title="Tambah Akun Slot Workshop"
+        title="Undang Anggota Workshop via Email"
+        subtitle="Anggota yang diundang dapat langsung login memakai email tanpa PIN."
         maxWidthClass="max-w-md"
       >
-        <form onSubmit={(e) => void handleCreateMember(e)} className="space-y-3 text-xs">
+        <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-3 text-xs">
           <div>
             <label className="mb-1 block font-semibold">Nama Tampilan</label>
             <input
@@ -1191,13 +1238,13 @@ export const AuditAndProfileScreen: React.FC = () => {
             />
           </div>
           <div>
-            <label className="mb-1 block font-semibold">Email Akun</label>
+            <label className="mb-1 block font-semibold">Email Undangan</label>
             <input
               type="email"
               required
               value={inviteEmail}
               onChange={(e) => setInviteEmail(e.target.value)}
-              placeholder="teknisi5@reshoes.id"
+              placeholder="nama@gmail.com"
               className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
             />
           </div>
@@ -1224,36 +1271,20 @@ export const AuditAndProfileScreen: React.FC = () => {
               />
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="mb-1 block font-semibold">PIN Login (4–8 digit)</label>
-              <input
-                type="password"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                required
-                maxLength={8}
-                value={invitePin}
-                onChange={(e) => setInvitePin(e.target.value.replace(/\D/g, ''))}
-                placeholder="Wajib 4–8 angka"
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block font-semibold">Tautkan Teknisi</label>
-              <select
-                value={inviteTechId}
-                onChange={(e) => setInviteTechId(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
-              >
-                <option value="">Tidak ditautkan</option>
-                {state.technicians.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div>
+            <label className="mb-1 block font-semibold">Tautkan Profil Teknisi (Opsional)</label>
+            <select
+              value={inviteTechId}
+              onChange={(e) => setInviteTechId(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+            >
+              <option value="">Tidak ditautkan / Buat otomatis jika Teknisi</option>
+              {state.technicians.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -1268,77 +1299,95 @@ export const AuditAndProfileScreen: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
             >
               <Plus className="h-4 w-4" />
-              Simpan Akun
+              Kirim Undangan Email
             </button>
           </div>
         </form>
       </ModalDialog>
 
-      {/* Owner Set/Change Member PIN Modal */}
+      {/* Owner Edit Workshop Member Modal (No PIN) */}
       <ModalDialog
-        open={Boolean(pinTarget)}
-        onClose={() => setPinTarget(null)}
-        title={`Atur PIN — ${pinTarget?.displayName ?? ''}`}
-        maxWidthClass="max-w-sm"
+        open={Boolean(editMemberTarget)}
+        onClose={() => setEditMemberTarget(null)}
+        title={`Edit Akun — ${editMemberTarget?.displayName ?? ''}`}
+        maxWidthClass="max-w-md"
       >
-        {pinTarget && (
-          <form onSubmit={(e) => void handleSaveMemberPin(e)} className="space-y-3 text-xs">
-            <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-              <div className="font-bold">{pinTarget.displayName}</div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                {pinTarget.slotCode} · {APP_ROLE_LABELS[pinTarget.role]}
-              </div>
-            </div>
+        {editMemberTarget && (
+          <form onSubmit={(e) => void handleSaveEditedMember(e)} className="space-y-3 text-xs">
             <div>
-              <label className="mb-1 block font-semibold">PIN Baru (4–8 digit angka)</label>
-              <div className="relative">
-                <input
-                  type={showModalPin ? 'text' : 'password'}
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={8}
-                  value={newPinValue}
-                  onChange={(e) => setNewPinValue(e.target.value.replace(/\D/g, ''))}
-                  placeholder="••••••"
-                  autoFocus
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 pr-9 tracking-widest"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowModalPin((p) => !p)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
-                >
-                  {showModalPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
-            <div>
-              <label className="mb-1 block font-semibold">Konfirmasi PIN Baru</label>
+              <label className="mb-1 block font-semibold">Nama Tampilan</label>
               <input
-                type={showModalPin ? 'text' : 'password'}
-                inputMode="numeric"
-                pattern="[0-9]*"
-                maxLength={8}
-                value={confirmNewPinValue}
-                onChange={(e) => setConfirmNewPinValue(e.target.value.replace(/\D/g, ''))}
-                placeholder="••••••"
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 tracking-widest"
+                type="text"
+                required
+                value={editMemberName}
+                onChange={(e) => setEditMemberName(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Email Login</label>
+              <input
+                type="email"
+                required
+                value={editMemberEmail}
+                onChange={(e) => setEditMemberEmail(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-semibold">Peran (Role)</label>
+                <select
+                  value={editMemberRole}
+                  disabled={editMemberTarget.role === 'OWNER'}
+                  onChange={(e) => setEditMemberRole(e.target.value as AppRole)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 disabled:opacity-60"
+                >
+                  {editMemberTarget.role === 'OWNER' && <option value="OWNER">Owner</option>}
+                  <option value="TECHNICIAN">Teknisi</option>
+                  <option value="ADMIN">Admin / Kasir</option>
+                  <option value="QC_INSPECTOR">QC Inspector</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Kode Slot</label>
+                <input
+                  type="text"
+                  value={editMemberSlot}
+                  onChange={(e) => setEditMemberSlot(e.target.value)}
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Tautkan Teknisi</label>
+              <select
+                value={editMemberTechId}
+                onChange={(e) => setEditMemberTechId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              >
+                <option value="">Tidak ditautkan</option>
+                {state.technicians.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setPinTarget(null)}
+                onClick={() => setEditMemberTarget(null)}
                 className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                disabled={savingPin}
+                disabled={savingMember}
                 className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
               >
-                {savingPin ? 'Menyimpan...' : 'Simpan PIN'}
+                {savingMember ? 'Menyimpan...' : 'Simpan Perubahan'}
               </button>
             </div>
           </form>
@@ -1588,7 +1637,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       >
         <div className="space-y-3 text-xs">
           <p className="text-[var(--text-secondary)]">
-            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun &amp; PIN tetap aman.
+            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun &amp; undangan tetap aman.
           </p>
           <div className="flex justify-end gap-2 pt-2">
             <button

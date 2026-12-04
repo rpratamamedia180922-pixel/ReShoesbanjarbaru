@@ -4,9 +4,11 @@ import {
   Camera,
   CheckCircle2,
   DollarSign,
+  Edit3,
   FileSpreadsheet,
   Plus,
   Printer,
+  RotateCcw,
   Wallet,
 } from 'lucide-react';
 import {
@@ -22,10 +24,13 @@ import {
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import {
+  EarningApprovalStatus,
   PAYROLL_STATUS_LABELS,
+  PaidStatus,
   Payroll,
   PayrollStatus,
   TECHNICIAN_LEVEL_LABELS,
+  TechnicianEarning,
   WAGE_POLICY_METHOD_LABELS,
 } from '../types/models';
 import {
@@ -48,6 +53,9 @@ export const FinanceScreen: React.FC = () => {
     advancePayrollStatus,
     addFinancialAdjustment,
     recordPayrollPayment,
+    editPayroll,
+    editTechnicianEarning,
+    resetPayroll,
     showToast,
   } = useReShoes();
 
@@ -61,6 +69,30 @@ export const FinanceScreen: React.FC = () => {
   const [payRef, setPayRef] = useState('');
   const [payReceiptUrl, setPayReceiptUrl] = useState<string | null>(null);
   const [slipPayroll, setSlipPayroll] = useState<Payroll | null>(null);
+
+  // Edit Payroll Modal state
+  const [editPayrollTarget, setEditPayrollTarget] = useState<Payroll | null>(null);
+  const [editGrossRp, setEditGrossRp] = useState(0);
+  const [editAdjRp, setEditAdjRp] = useState(0);
+  const [editPaidRp, setEditPaidRp] = useState(0);
+  const [editStageCount, setEditStageCount] = useState(0);
+  const [editPayrollStatus, setEditPayrollStatus] = useState<PayrollStatus>('DRAFT');
+  const [editPayrollReason, setEditPayrollReason] = useState('');
+  const [savingPayrollEdit, setSavingPayrollEdit] = useState(false);
+
+  // Edit Earning Modal state
+  const [editEarningTarget, setEditEarningTarget] = useState<TechnicianEarning | null>(null);
+  const [editEarningAmountRp, setEditEarningAmountRp] = useState(0);
+  const [editEarningApproval, setEditEarningApproval] = useState<EarningApprovalStatus>('APPROVED');
+  const [editEarningPaidStatus, setEditEarningPaidStatus] = useState<PaidStatus>('UNPAID');
+  const [editEarningReason, setEditEarningReason] = useState('');
+  const [savingEarningEdit, setSavingEarningEdit] = useState(false);
+
+  // Reset Payroll Modal state
+  const [resetTarget, setResetTarget] = useState<{ payroll?: Payroll; periodMonth: string } | null>(null);
+  const [resetMode, setResetMode] = useState<'RESET_AMOUNTS' | 'CLEAR_SLIP'>('RESET_AMOUNTS');
+  const [resetReason, setResetReason] = useState('');
+  const [resettingPayroll, setResettingPayroll] = useState(false);
 
   const monthOptions = useMemo(() => {
     const set = new Set(recentPeriodMonths(6));
@@ -127,6 +159,20 @@ export const FinanceScreen: React.FC = () => {
                   <Plus className="h-4 w-4" />
                   Generate Payroll
                 </button>
+                {scopedPayrolls.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetTarget({ periodMonth: selectedMonth });
+                      setResetMode('RESET_AMOUNTS');
+                      setResetReason('');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-2 text-xs font-bold text-[var(--error)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset Periode
+                  </button>
+                )}
               </>
             )}
             {isOwner && (
@@ -242,6 +288,34 @@ export const FinanceScreen: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            setEditPayrollTarget(pay);
+                            setEditGrossRp(pay.grossEarningsRp);
+                            setEditAdjRp(pay.adjustmentTotalRp);
+                            setEditPaidRp(pay.totalPaidRp);
+                            setEditStageCount(pay.stageCount);
+                            setEditPayrollStatus(pay.status);
+                            setEditPayrollReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Edit Payroll
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetTarget({ payroll: pay, periodMonth: pay.periodMonth });
+                            setResetMode('RESET_AMOUNTS');
+                            setResetReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-2.5 py-1.5 text-xs font-bold text-[var(--error)]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Reset
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             setAdjModalPayroll(pay);
                             setAdjAmount(0);
                             setAdjReason('');
@@ -314,6 +388,7 @@ export const FinanceScreen: React.FC = () => {
                   <th className="px-4 py-3">Tanggal</th>
                   <th className="px-4 py-3 text-right">Nominal</th>
                   <th className="px-4 py-3 text-center">Approval / Bayar</th>
+                  {isManager && <th className="px-4 py-3 text-center">Aksi</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--divider-subtle)]">
@@ -351,6 +426,24 @@ export const FinanceScreen: React.FC = () => {
                           <StatusBadge label={badge.label} tone={badge.tone} />
                         </div>
                       </td>
+                      {isManager && (
+                        <td className="px-4 py-3 text-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditEarningTarget(e);
+                              setEditEarningAmountRp(e.amountRp);
+                              setEditEarningApproval(e.approvalStatus ?? 'APPROVED');
+                              setEditEarningPaidStatus(e.paidStatus);
+                              setEditEarningReason('');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold hover:border-[var(--primary)]"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            Edit
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -492,11 +585,333 @@ export const FinanceScreen: React.FC = () => {
         )}
       </ModalDialog>
 
+      {/* Edit Payroll Modal */}
+      <ModalDialog
+        open={Boolean(editPayrollTarget)}
+        onClose={() => setEditPayrollTarget(null)}
+        title={`Edit Payroll • ${editPayrollTarget?.technicianName ?? ''}`}
+        subtitle={editPayrollTarget ? formatPeriodMonthLabel(editPayrollTarget.periodMonth) : ''}
+        maxWidthClass="max-w-md"
+      >
+        {editPayrollTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingPayrollEdit(true);
+              const res = await editPayroll({
+                payrollId: editPayrollTarget.id,
+                grossEarningsRp: Math.max(0, editGrossRp),
+                adjustmentTotalRp: editAdjRp,
+                totalPaidRp: Math.max(0, editPaidRp),
+                stageCount: Math.max(0, editStageCount),
+                status: editPayrollStatus,
+                reason: editPayrollReason.trim() || undefined,
+              });
+              setSavingPayrollEdit(false);
+              if (res.ok) setEditPayrollTarget(null);
+            }}
+            className="space-y-3 text-xs"
+          >
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-bold">Gross Upah (Rp)</label>
+                <NumericInput
+                  min={0}
+                  emptyFallback={0}
+                  value={editGrossRp}
+                  onChange={setEditGrossRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Bonus / Potongan (Rp)</label>
+                <NumericInput
+                  allowNegative
+                  emptyFallback={0}
+                  value={editAdjRp}
+                  onChange={setEditAdjRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Sudah Dibayarkan (Rp)</label>
+                <NumericInput
+                  min={0}
+                  emptyFallback={0}
+                  value={editPaidRp}
+                  onChange={setEditPaidRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Jumlah Tahap</label>
+                <NumericInput
+                  min={0}
+                  emptyFallback={0}
+                  value={editStageCount}
+                  onChange={setEditStageCount}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-bold">Status Payroll</label>
+              <select
+                value={editPayrollStatus}
+                onChange={(e) => setEditPayrollStatus(e.target.value as PayrollStatus)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              >
+                {(Object.keys(PAYROLL_STATUS_LABELS) as PayrollStatus[]).map((st) => (
+                  <option key={st} value={st}>
+                    {PAYROLL_STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-bold">Catatan Perubahan (Opsional)</label>
+              <input
+                type="text"
+                value={editPayrollReason}
+                onChange={(e) => setEditPayrollReason(e.target.value)}
+                placeholder="Misal: Koreksi nominal lembur / potongan bahan"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+            <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5 text-[11px]">
+              Sisa Saldo Baru:{' '}
+              <strong className="font-mono-num text-[var(--warning)]">
+                {formatRupiah(Math.max(0, Math.max(0, editGrossRp + editAdjRp) - Math.max(0, editPaidRp)))}
+              </strong>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditPayrollTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingPayrollEdit}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {savingPayrollEdit ? 'Menyimpan...' : 'Simpan Payroll'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Edit Technician Earning Modal */}
+      <ModalDialog
+        open={Boolean(editEarningTarget)}
+        onClose={() => setEditEarningTarget(null)}
+        title={`Edit Upah Tahap • ${editEarningTarget?.shoeCode ?? ''}`}
+        subtitle={editEarningTarget ? `${editEarningTarget.stageName} · ${editEarningTarget.technicianName}` : ''}
+        maxWidthClass="max-w-sm"
+      >
+        {editEarningTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingEarningEdit(true);
+              const res = await editTechnicianEarning({
+                earningId: editEarningTarget.id,
+                amountRp: Math.max(0, editEarningAmountRp),
+                approvalStatus: editEarningApproval,
+                paidStatus: editEarningPaidStatus,
+                reason: editEarningReason.trim() || undefined,
+              });
+              setSavingEarningEdit(false);
+              if (res.ok) setEditEarningTarget(null);
+            }}
+            className="space-y-3 text-xs"
+          >
+            <div>
+              <label className="mb-1 block font-bold">Nominal Upah (Rp)</label>
+              <NumericInput
+                min={0}
+                emptyFallback={0}
+                value={editEarningAmountRp}
+                onChange={setEditEarningAmountRp}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-bold"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block font-bold">Approval</label>
+                <select
+                  value={editEarningApproval}
+                  onChange={(e) => setEditEarningApproval(e.target.value as EarningApprovalStatus)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                >
+                  <option value="APPROVED">APPROVED</option>
+                  <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>
+                  <option value="REJECTED">REJECTED</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Status Bayar</label>
+                <select
+                  value={editEarningPaidStatus}
+                  onChange={(e) => setEditEarningPaidStatus(e.target.value as PaidStatus)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                >
+                  <option value="UNPAID">Belum Dibayar</option>
+                  <option value="PARTIALLY_PAID">Sebagian</option>
+                  <option value="PAID">Lunas</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-bold">Catatan (Opsional)</label>
+              <input
+                type="text"
+                value={editEarningReason}
+                onChange={(e) => setEditEarningReason(e.target.value)}
+                placeholder="Misal: Penyesuaian tarif tahap"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditEarningTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingEarningEdit}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {savingEarningEdit ? 'Menyimpan...' : 'Simpan Upah'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Reset Payroll Confirmation Modal */}
+      <ModalDialog
+        open={Boolean(resetTarget)}
+        onClose={() => setResetTarget(null)}
+        title={
+          resetTarget?.payroll
+            ? `Reset Payroll • ${resetTarget.payroll.technicianName}`
+            : `Reset Payroll Periode ${resetTarget ? formatPeriodMonthLabel(resetTarget.periodMonth) : ''}`
+        }
+        maxWidthClass="max-w-md"
+      >
+        {resetTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setResettingPayroll(true);
+              const res = await resetPayroll({
+                payrollId: resetTarget.payroll?.id,
+                periodMonth: resetTarget.payroll ? undefined : resetTarget.periodMonth,
+                mode: resetMode,
+                reason: resetReason.trim() || undefined,
+              });
+              setResettingPayroll(false);
+              if (res.ok) setResetTarget(null);
+            }}
+            className="space-y-3 text-xs"
+          >
+            <div className="space-y-2">
+              <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                <input
+                  type="radio"
+                  name="resetMode"
+                  checked={resetMode === 'RESET_AMOUNTS'}
+                  onChange={() => setResetMode('RESET_AMOUNTS')}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-bold">Reset Pembayaran &amp; Adjustment ke Draft</div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    Menghapus riwayat pembayaran &amp; bonus/potongan slip ini lalu mengembalikan status ke DRAFT dengan sisa penuh.
+                  </div>
+                </div>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)]/40 p-3">
+                <input
+                  type="radio"
+                  name="resetMode"
+                  checked={resetMode === 'CLEAR_SLIP'}
+                  onChange={() => setResetMode('CLEAR_SLIP')}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-bold text-[var(--error)]">Hapus Slip &amp; Buka Generate Ulang</div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    Menghapus slip payroll terpilih dan membuka kembali rincian upah agar dapat di-generate ulang dari awal.
+                  </div>
+                </div>
+              </label>
+            </div>
+            <div>
+              <label className="mb-1 block font-bold">Alasan Reset (Opsional)</label>
+              <input
+                type="text"
+                value={resetReason}
+                onChange={(e) => setResetReason(e.target.value)}
+                placeholder="Misal: Koreksi hitung gaji periode berjalan"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={resettingPayroll}
+                className="rounded-xl bg-[var(--error)] px-4 py-2 font-bold text-white disabled:opacity-50"
+              >
+                {resettingPayroll ? 'Mereset...' : 'Konfirmasi Reset'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
       {/* Printable Payroll Slip */}
       <PrintableDocumentModal
         open={Boolean(slipPayroll)}
         onClose={() => setSlipPayroll(null)}
         title={`Slip Payroll • ${slipPayroll?.technicianName ?? ''}`}
+        printerSettings={state.printerSettings}
+        onPrintStatus={(msg, tone) => showToast(msg, tone)}
+        plainText={
+          slipPayroll
+            ? [
+                state.settings.shopName.toUpperCase(),
+                'SLIP GAJI & UPAH TEKNISI',
+                '--------------------------------',
+                `Periode  : ${formatPeriodMonthLabel(slipPayroll.periodMonth)}`,
+                `Teknisi  : ${slipPayroll.technicianName}`,
+                `Status   : ${PAYROLL_STATUS_LABELS[slipPayroll.status as PayrollStatus]}`,
+                `Tahapan  : ${slipPayroll.stageCount} tahap`,
+                '--------------------------------',
+                `Gross    : ${formatRupiah(slipPayroll.grossEarningsRp)}`,
+                `Bonus/Pot: ${formatRupiah(slipPayroll.adjustmentTotalRp)}`,
+                `Total Net: ${formatRupiah(Math.max(0, slipPayroll.grossEarningsRp + slipPayroll.adjustmentTotalRp))}`,
+                `Dibayar  : ${formatRupiah(slipPayroll.totalPaidRp)}`,
+                `Sisa     : ${formatRupiah(slipPayroll.outstandingRp)}`,
+                '--------------------------------',
+                'Terima kasih atas kerja keras Anda',
+              ].join('\n')
+            : undefined
+        }
       >
         {slipPayroll && (
           <div className="space-y-4 text-xs text-slate-900">

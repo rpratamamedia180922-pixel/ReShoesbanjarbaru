@@ -55,6 +55,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     activeMember,
     isManager,
     isOwner,
+    canUseOwnerSwitch,
+    isOwnerImpersonating,
+    switchAccountAsOwner,
+    returnToOwnerAccount,
     currentScreen,
     setCurrentScreen,
     setHighlightedShoeId,
@@ -69,6 +73,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toasts,
     dismissToast,
   } = useReShoes();
+
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+
+  const handleOwnerSwitch = async (targetMemberId: string) => {
+    if (!targetMemberId || targetMemberId === activeMember?.id || switchingAccount) return;
+    setSwitchingAccount(true);
+    try {
+      await switchAccountAsOwner(targetMemberId);
+      setMobileDrawerOpen(false);
+    } finally {
+      setSwitchingAccount(false);
+    }
+  };
 
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -228,6 +245,37 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
 
           <div className="border-t border-[var(--border-default)] p-3">
+            {canUseOwnerSwitch && (
+              <div className="mb-2.5 space-y-1.5 rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/35 p-2">
+                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                  <span>Akses Cepat Owner</span>
+                  {isOwnerImpersonating && (
+                    <button
+                      type="button"
+                      disabled={switchingAccount}
+                      onClick={() => void returnToOwnerAccount()}
+                      className="underline hover:opacity-80"
+                    >
+                      Ke Owner
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="Pindah akun workshop tanpa batas"
+                  disabled={switchingAccount}
+                  value={activeMember?.id ?? ''}
+                  onChange={(e) => void handleOwnerSwitch(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-[11px] font-semibold outline-none"
+                >
+                  {state.members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName} ({APP_ROLE_LABELS[m.role]}){!m.active ? ' [Nonaktif]' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="mb-2.5 flex items-center justify-between rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
               <div className="min-w-0">
                 <div className="truncate text-xs font-bold">{activeMember?.displayName}</div>
@@ -306,6 +354,34 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </div>
               </div>
               <div className="border-t border-[var(--border-default)] p-3 space-y-2">
+                {canUseOwnerSwitch && (
+                  <div className="space-y-1.5 rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/35 p-2">
+                    <div className="flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                      <span>Masuk Semua Akun (Owner)</span>
+                      {isOwnerImpersonating && (
+                        <button
+                          type="button"
+                          onClick={() => void returnToOwnerAccount()}
+                          className="underline"
+                        >
+                          Kembali ke Owner
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      disabled={switchingAccount}
+                      value={activeMember?.id ?? ''}
+                      onChange={(e) => void handleOwnerSwitch(e.target.value)}
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs font-semibold"
+                    >
+                      {state.members.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName} ({APP_ROLE_LABELS[m.role]}){!m.active ? ' [Nonaktif]' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={logout}
@@ -356,6 +432,35 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2">
+              {canUseOwnerSwitch && (
+                <div className="hidden items-center gap-1.5 md:flex">
+                  <select
+                    aria-label="Owner Quick Switch User"
+                    disabled={switchingAccount}
+                    value={activeMember?.id ?? ''}
+                    onChange={(e) => void handleOwnerSwitch(e.target.value)}
+                    className="max-w-[190px] rounded-xl border border-[var(--brand-gold)]/45 bg-[var(--surface-secondary)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--text-primary)] outline-none"
+                    title="Owner dapat langsung masuk ke akun user mana pun tanpa halangan"
+                  >
+                    {state.members.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        Akun: {m.displayName} ({APP_ROLE_LABELS[m.role]})
+                      </option>
+                    ))}
+                  </select>
+                  {isOwnerImpersonating && (
+                    <button
+                      type="button"
+                      disabled={switchingAccount}
+                      onClick={() => void returnToOwnerAccount()}
+                      className="whitespace-nowrap rounded-xl bg-[#E5B339] px-2.5 py-1.5 text-[11px] font-extrabold text-[#101C28]"
+                    >
+                      Kembali Owner
+                    </button>
+                  )}
+                </div>
+              )}
+
               {connectionStatus !== 'online' ? (
                 <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2 py-1 text-[11px] font-bold text-[var(--error)]">
                   <WifiOff className="h-3.5 w-3.5" />
@@ -497,6 +602,25 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </header>
 
           <main className="mx-auto w-full max-w-7xl flex-1 px-2.5 pb-20 pt-3 sm:px-4 sm:pt-4 lg:px-6 lg:pb-8 lg:pt-5">
+            {isOwnerImpersonating && activeMember && (
+              <div className="no-print mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5B339]/55 bg-[#E5B339]/15 px-3.5 py-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-[#E5B339]" />
+                  <span>
+                    Mode Akses Owner sedang membuka akun:{' '}
+                    <strong>{activeMember.displayName}</strong> ({APP_ROLE_LABELS[activeMember.role]})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={switchingAccount}
+                  onClick={() => void returnToOwnerAccount()}
+                  className="rounded-xl bg-[#E5B339] px-3 py-1 text-[11px] font-extrabold text-[#101C28]"
+                >
+                  Kembali ke Owner
+                </button>
+              </div>
+            )}
             {children}
           </main>
 

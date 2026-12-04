@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Printer, X, LayoutGrid, Table as TableIcon, Clock, AlertTriangle, PauseCircle, CheckCircle2 } from 'lucide-react';
+import { Printer, X, LayoutGrid, Table as TableIcon, Clock, AlertTriangle, PauseCircle, CheckCircle2, Bluetooth } from 'lucide-react';
 import {
   ARCHIVE_STATUS_LABELS,
   ASSIGNMENT_STATUS_LABELS,
@@ -8,11 +8,19 @@ import {
   ORDER_PAYMENT_STATUS_LABELS,
   ORDER_STATUS_LABELS,
   PAYROLL_STATUS_LABELS,
+  PrinterReceiptSettings,
   WA_DELIVERY_STATUS_LABELS,
   Shoe,
   ShoeQueueStatus,
 } from '../types/models';
 import { DeadlineUrgency, formatCompactRupiah, formatDate, formatLiveCountdown, formatRupiah } from '../utils/formatters';
+import {
+  connectThermalPrinter,
+  getThermalPrinterStatus,
+  printDocumentWithThermalSupport,
+  resolvePreferredTransport,
+  subscribeThermalPrinterStatus,
+} from '../services/thermalPrinter';
 
 export const ReShoesCard: React.FC<{
   children: React.ReactNode;
@@ -499,14 +507,28 @@ export const ShoeQrCodeModal: React.FC<{ shoe: Shoe | null; onClose: () => void 
             <span>{formatDate(shoe.deadlineMillis)}</span>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => window.print()}
-          className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-bold text-[var(--text-inverted)]"
-        >
-          <Printer className="h-4 w-4" />
-          Cetak Tag QR
-        </button>
+        <div className="flex w-full flex-col gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              void printDocumentWithThermalSupport({
+                qrShoe: shoe,
+                forceDirectThermal: true,
+              })
+            }
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-bold text-[var(--text-inverted)]"
+          >
+            <Printer className="h-4 w-4" />
+            Cetak Langsung ke Printer Thermal
+          </button>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)]"
+          >
+            Dialog Cetak Sistem / PDF
+          </button>
+        </div>
       </div>
     )}
   </ModalDialog>
@@ -543,22 +565,90 @@ export const PrintableDocumentModal: React.FC<{
   open: boolean;
   onClose: () => void;
   title: string;
+  plainText?: string;
+  printerSettings?: PrinterReceiptSettings;
+  onPrintStatus?: (message: string, tone: 'success' | 'info' | 'warning') => void;
   children: React.ReactNode;
-}> = ({ open, onClose, title, children }) => {
+}> = ({ open, onClose, title, plainText, printerSettings, onPrintStatus, children }) => {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [thermalStatus, setThermalStatus] = useState(() => getThermalPrinterStatus());
+  const [printing, setPrinting] = useState(false);
+
+  useEffect(() => {
+    return subscribeThermalPrinterStatus(() => {
+      setThermalStatus(getThermalPrinterStatus());
+    });
+  }, []);
+
   if (!open) return null;
+
+  const extractPrintableText = (): string => {
+    if (plainText && plainText.trim()) return plainText;
+    const rawText = contentRef.current?.innerText?.trim();
+    return rawText || title;
+  };
+
+  const handleDirectThermalPrint = async () => {
+    setPrinting(true);
+    try {
+      await printDocumentWithThermalSupport({
+        plainText: extractPrintableText(),
+        printerSettings,
+        forceDirectThermal: true,
+        onStatus: onPrintStatus,
+      });
+    } finally {
+      setPrinting(false);
+    }
+  };
+
+  const handleConnectThermal = async () => {
+    const res = await connectThermalPrinter(resolvePreferredTransport(printerSettings?.connectionType));
+    if (res.ok) {
+      onPrintStatus?.(`Printer thermal terhubung: ${res.deviceName}`, 'success');
+    } else if (res.error) {
+      onPrintStatus?.(res.error, 'warning');
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
       <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-white text-slate-900 shadow-2xl">
-        <div className="no-print flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3">
-          <h3 className="text-sm font-bold text-slate-900">{title}</h3>
-          <div className="flex items-center gap-2">
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold text-slate-900">{title}</h3>
+            {thermalStatus.connected ? (
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                <Bluetooth className="h-3 w-3" />
+                {thermalStatus.deviceName}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleConnectThermal()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <Bluetooth className="h-3 w-3 text-sky-600" />
+                Hubungkan Thermal
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={printing}
+              onClick={() => void handleDirectThermalPrint()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              <Printer className="h-4 w-4" />
+              {printing ? 'Mencetak...' : thermalStatus.connected ? 'Cetak Thermal Langsung' : 'Cetak & Konek Thermal'}
+            </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
             >
-              <Printer className="h-4 w-4" />
-              Cetak / Simpan PDF
+              PDF / Sistem
             </button>
             <button
               type="button"
@@ -570,7 +660,9 @@ export const PrintableDocumentModal: React.FC<{
             </button>
           </div>
         </div>
-        <div className="overflow-y-auto p-6 sm:p-8">{children}</div>
+        <div ref={contentRef} className="thermal-print-sheet overflow-y-auto p-6 sm:p-8">
+          {children}
+        </div>
       </div>
     </div>
   );

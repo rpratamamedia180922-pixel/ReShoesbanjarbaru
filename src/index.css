@@ -108,6 +108,9 @@
 }
 
 @media print {
+  @page {
+    margin: 2mm;
+  }
   .no-print {
     display: none !important;
   }
@@ -116,6 +119,15 @@
   }
   body {
     background: #FFFFFF !important;
-    color: #0F172A !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .thermal-print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 auto !important;
+    padding: 2mm !important;
+    color: #000000 !important;
   }
 }

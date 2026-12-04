@@ -23,6 +23,7 @@ import {
   AuditLog,
   Customer,
   DryRunResetSummary,
+  EarningApprovalStatus,
   FinancialAdjustment,
   FinancialPeriodFilter,
   FinancialPeriodSnapshot,
@@ -42,6 +43,7 @@ import {
   OrderUpdateInput,
   OtherFinancialEntry,
   OwnerFinancialTarget,
+  PaidStatus,
   PairInventoryUsage,
   PairInventoryUsageStatus,
   Partner,
@@ -334,6 +336,9 @@ interface ReShoesContextValue {
   isOwner: boolean;
   isAdmin: boolean;
   isTechnician: boolean;
+  rootOwnerId: string | null;
+  isOwnerImpersonating: boolean;
+  canUseOwnerSwitch: boolean;
   currentScreen: AppScreenId;
   setCurrentScreen: (screen: AppScreenId) => void;
   highlightedShoeId: string | null;
@@ -355,6 +360,9 @@ interface ReShoesContextValue {
 
   setupInitialOwnerPin: (pin: string) => Promise<ActionResult>;
   loginAsMember: (memberId: string, pinAttempt: string) => Promise<ActionResult>;
+  loginWithEmail: (email: string) => Promise<ActionResult>;
+  switchAccountAsOwner: (targetMemberId: string) => Promise<ActionResult>;
+  returnToOwnerAccount: () => Promise<ActionResult>;
   logout: () => void;
   setMemberPin: (targetMemberId: string, pin: string) => Promise<ActionResult>;
   createWorkshopMember: (payload: {
@@ -364,7 +372,7 @@ interface ReShoesContextValue {
     role: AppRole;
     slotCode: string;
     linkedTechnicianId?: string | null;
-    pin: string;
+    pin?: string;
     active?: boolean;
   }) => Promise<ActionResult>;
   inviteWorkshopMember: (payload: {
@@ -375,6 +383,14 @@ interface ReShoesContextValue {
     linkedTechnicianId?: string | null;
     pinCode?: string;
   }) => Promise<ActionResult>;
+  createEmailInvite: (payload: {
+    email: string;
+    displayName: string;
+    role: AppRole;
+    slotCode?: string;
+    linkedTechnicianId?: string | null;
+  }) => Promise<ActionResult>;
+  revokeEmailInvite: (inviteId: string) => Promise<ActionResult>;
   toggleMemberActive: (memberId: string) => Promise<ActionResult>;
   deleteInvite: (inviteId: string) => void;
   deleteMember: (memberId: string) => void;
@@ -480,6 +496,28 @@ interface ReShoesContextValue {
     referenceNote?: string;
     receiptImageDataUrl?: string | null;
   }) => void;
+  editPayroll: (params: {
+    payrollId: string;
+    grossEarningsRp?: number;
+    adjustmentTotalRp?: number;
+    totalPaidRp?: number;
+    stageCount?: number;
+    status?: PayrollStatus;
+    reason?: string;
+  }) => Promise<ActionResult>;
+  editTechnicianEarning: (params: {
+    earningId: string;
+    amountRp: number;
+    approvalStatus?: EarningApprovalStatus;
+    paidStatus?: PaidStatus;
+    reason?: string;
+  }) => Promise<ActionResult>;
+  resetPayroll: (params: {
+    payrollId?: string;
+    periodMonth?: string;
+    mode?: 'RESET_AMOUNTS' | 'CLEAR_SLIP';
+    reason?: string;
+  }) => Promise<ActionResult>;
 
   saveServiceTemplate: (template: ServiceTemplate, syncActiveRates?: boolean) => Promise<ActionResult>;
   syncActiveRates: (reason?: string) => Promise<{ ok: boolean; updatedCount?: number; error?: string }>;
@@ -555,6 +593,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [aiNarrativeState, setAiNarrativeState] = useState<AiNarrativeState>({ status: 'idle' });
   const [serverUrl, setServerUrlState] = useState<string>(() => loadInitialServerUrl());
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [rootOwnerId, setRootOwnerId] = useState<string | null>(null);
   const [ownerInitialized, setOwnerInitialized] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const isStandaloneApp = useMemo(() => detectStandaloneShell(), []);
@@ -606,6 +645,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const clearSessionState = useCallback(() => {
     authTokenRef.current = null;
     setAuthToken(null);
+    setRootOwnerId(null);
     setState((prev) => ({ ...prev, activeMemberId: null }));
     setAiNarrativeState({ status: 'idle' });
     setCurrentScreen('dashboard');
@@ -668,10 +708,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       const res = await fetch(buildApiUrl('/api/auth/accounts'));
       if (!res.ok) throw new Error('HTTP error');
-      const data = (await res.json()) as { accounts?: WorkshopMember[]; ownerInitialized?: boolean };
-      if (Array.isArray(data.accounts)) {
-        setState((prev) => ({ ...prev, members: data.accounts! }));
-      }
+      const data = (await res.json()) as {
+        accounts?: WorkshopMember[];
+        invites?: WorkshopInvite[];
+        ownerInitialized?: boolean;
+      };
+      setState((prev) => ({
+        ...prev,
+        ...(Array.isArray(data.accounts) ? { members: data.accounts } : {}),
+        ...(Array.isArray(data.invites) ? { invites: data.invites } : {}),
+      }));
       if (typeof data.ownerInitialized === 'boolean') {
         setOwnerInitialized(data.ownerInitialized);
       }
@@ -888,8 +934,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [state.appearanceMode]);
 
   const activeMember = useMemo(
-    () => state.members.find((m) => m.id === state.activeMemberId && m.active) ?? null,
-    [state.members, state.activeMemberId]
+    () => state.members.find((m) => m.id === state.activeMemberId && (m.active || Boolean(rootOwnerId))) ?? null,
+    [rootOwnerId, state.members, state.activeMemberId]
   );
 
   const activeTechnician = useMemo(() => {
@@ -904,6 +950,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isAdmin = activeMember?.role === 'ADMIN' || activeMember?.role === 'QC_INSPECTOR';
   const isManager = isOwner || isAdmin;
   const isTechnician = activeMember?.role === 'TECHNICIAN';
+  const isOwnerImpersonating = Boolean(rootOwnerId && activeMember && activeMember.id !== rootOwnerId);
+  const canUseOwnerSwitch = isOwner || isOwnerImpersonating;
 
   const setServerUrl = useCallback(
     (nextUrl: string) => {
@@ -1272,6 +1320,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         authTokenRef.current = json.token;
         setAuthToken(json.token);
+        setRootOwnerId(json.member.role === 'OWNER' ? json.member.id : null);
         if (json.snapshot) {
           applyServerSnapshot(json.snapshot);
         }
@@ -1288,6 +1337,93 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     },
     [applyServerSnapshot, buildApiUrl, showToast]
   );
+
+  const loginWithEmail = useCallback(
+    async (rawEmail: string): Promise<ActionResult> => {
+      const email = (rawEmail ?? '').trim().toLowerCase();
+      if (!email || !email.includes('@')) {
+        const err = 'Masukkan alamat email yang valid.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      try {
+        const res = await fetch(buildApiUrl('/api/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        });
+        const json = (await res.json()) as {
+          token?: string;
+          member?: WorkshopMember;
+          rootOwnerId?: string | null;
+          activatedFromInvite?: boolean;
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          error?: string;
+        };
+        if (!res.ok || !json.token || !json.member) {
+          const err = json.error || 'Email belum terdaftar atau belum mendapat undangan Owner.';
+          showToast(err, 'error');
+          return { ok: false, error: err };
+        }
+        authTokenRef.current = json.token;
+        setAuthToken(json.token);
+        setRootOwnerId(json.rootOwnerId ?? (json.member.role === 'OWNER' ? json.member.id : null));
+        if (json.snapshot) {
+          applyServerSnapshot(json.snapshot);
+        }
+        setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+        setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+        setConnectionStatus('online');
+        showToast(
+          json.activatedFromInvite
+            ? `Undangan diterima! Selamat datang, ${json.member.displayName}.`
+            : `Masuk sebagai ${json.member.displayName}`,
+          'success'
+        );
+        return { ok: true };
+      } catch {
+        const err = 'Gagal menghubungi server autentikasi workshop.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+    },
+    [applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const switchAccountAsOwner = useCallback(
+    async (targetMemberId: string): Promise<ActionResult> => {
+      const res = await apiRequest<{
+        token?: string;
+        member?: WorkshopMember;
+        rootOwnerId?: string | null;
+      }>('/api/auth/switch-user', {
+        method: 'POST',
+        body: { targetMemberId },
+      });
+      if (!res.ok || !res.data?.token || !res.data?.member) {
+        showToast(res.error || 'Gagal berpindah akun sebagai Owner.', 'error');
+        return { ok: false, error: res.error };
+      }
+      authTokenRef.current = res.data.token;
+      setAuthToken(res.data.token);
+      if (res.data.rootOwnerId !== undefined) {
+        setRootOwnerId(res.data.rootOwnerId);
+      }
+      setState((prev) => ({ ...prev, activeMemberId: res.data!.member!.id }));
+      setCurrentScreen(res.data.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+      showToast(`Beralih ke akun ${res.data.member.displayName} (${res.data.member.role}).`, 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const returnToOwnerAccount = useCallback(async (): Promise<ActionResult> => {
+    const ownerTargetId = rootOwnerId ?? stateRef.current.members.find((m) => m.role === 'OWNER' && m.active)?.id;
+    if (!ownerTargetId) {
+      return { ok: false, error: 'Akun Owner utama tidak ditemukan.' };
+    }
+    return switchAccountAsOwner(ownerTargetId);
+  }, [rootOwnerId, switchAccountAsOwner]);
 
   const logout = useCallback(() => {
     const token = authTokenRef.current;
@@ -1333,7 +1469,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal menyimpan akun workshop.', 'error');
         return { ok: false, error: res.error };
       }
-      showToast(`Akun ${payload.displayName} berhasil disimpan dengan PIN terenkripsi.`, 'success');
+      showToast(`Akun ${payload.displayName} (${payload.email}) berhasil disimpan.`, 'success');
       return { ok: true };
     },
     [apiRequest, showToast]
@@ -1351,6 +1487,37 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
     },
     [createWorkshopMember]
+  );
+
+  const createEmailInvite = useCallback<ReShoesContextValue['createEmailInvite']>(
+    async (payload) => {
+      const res = await apiRequest('/api/invites', {
+        method: 'POST',
+        body: payload,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengirim undangan email.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Undangan email dikirim ke ${payload.email}.`, 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const revokeEmailInvite = useCallback<ReShoesContextValue['revokeEmailInvite']>(
+    async (inviteId) => {
+      const res = await apiRequest('/api/invites/' + encodeURIComponent(inviteId), {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal membatalkan undangan email.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Undangan email dihapus.', 'info');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
   );
 
   const toggleMemberActive = useCallback(
@@ -1381,11 +1548,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteInvite = useCallback(
     (inviteId: string) => {
-      const nextInvites = stateRef.current.invites.filter((i) => i.id !== inviteId);
-      setState((prev) => ({ ...prev, invites: nextInvites }));
-      syncKvPatchToServer({ invites: nextInvites });
+      void revokeEmailInvite(inviteId);
     },
-    [syncKvPatchToServer]
+    [revokeEmailInvite]
   );
 
   const deleteMember = useCallback(
@@ -2009,6 +2174,61 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return;
       }
       showToast('Pembayaran gaji teknisi berhasil dicatat.', 'success');
+    },
+    [apiRequest, showToast]
+  );
+
+  const editPayroll = useCallback<ReShoesContextValue['editPayroll']>(
+    async (params) => {
+      const { payrollId, ...body } = params;
+      const res = await apiRequest('/api/payroll/' + encodeURIComponent(payrollId), {
+        method: 'PATCH',
+        body,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengedit data payroll teknisi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Data payroll teknisi berhasil diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const editTechnicianEarning = useCallback<ReShoesContextValue['editTechnicianEarning']>(
+    async (params) => {
+      const { earningId, ...body } = params;
+      const res = await apiRequest('/api/earnings/' + encodeURIComponent(earningId), {
+        method: 'PATCH',
+        body,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui nominal upah tahapan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Nominal upah tahapan & rekap payroll diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const resetPayroll = useCallback<ReShoesContextValue['resetPayroll']>(
+    async (params) => {
+      const res = await apiRequest('/api/payroll/reset', {
+        method: 'POST',
+        body: params,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mereset payroll teknisi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        params.mode === 'CLEAR_SLIP'
+          ? 'Slip payroll dihapus & upah dibuka kembali untuk generate ulang.'
+          : 'Pembayaran & penyesuaian payroll direset ke status Draft.',
+        'info'
+      );
+      return { ok: true };
     },
     [apiRequest, showToast]
   );
@@ -2810,6 +3030,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     isOwner,
     isAdmin,
     isTechnician,
+    rootOwnerId,
+    isOwnerImpersonating,
+    canUseOwnerSwitch,
     currentScreen,
     setCurrentScreen,
     highlightedShoeId,
@@ -2829,10 +3052,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setAppearanceMode,
     setupInitialOwnerPin,
     loginAsMember,
+    loginWithEmail,
+    switchAccountAsOwner,
+    returnToOwnerAccount,
     logout,
     setMemberPin,
     createWorkshopMember,
     inviteWorkshopMember,
+    createEmailInvite,
+    revokeEmailInvite,
     toggleMemberActive,
     deleteInvite,
     deleteMember,
@@ -2871,6 +3099,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     advancePayrollStatus,
     addFinancialAdjustment,
     recordPayrollPayment,
+    editPayroll,
+    editTechnicianEarning,
+    resetPayroll,
     saveServiceTemplate,
     syncActiveRates,
     saveCatalogItem,

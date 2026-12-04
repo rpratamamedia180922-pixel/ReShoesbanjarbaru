@@ -75,44 +75,42 @@ function completeWithRequiredPhotos(
   return engine.completeStageTask({ actorId, assignmentId, workNotes });
 }
 
-test('TEST 1, 2, 3, 5: FIFO ordering, FIFO lock rejection, progression to Bonding & next shoe unlock, and sequential stage lock', () => {
+test('TEST 1, 2, 3, 5: FIFO ordering, 5-pair batch limit rejection on #6, progression to Bonding & #6 unlock, and sequential stage lock', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
     const baseTime = Date.UTC(2026, 5, 1, 8, 0, 0);
-    // TEST 1: RS-001 enters 08:00, RS-002 enters 08:15
-    const o1 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Customer Satu',
-      deadlineHours: 24,
-      createdAtOverride: baseTime,
-      shoes: [makeShoe('REGLUE', 'Nike')],
-      billing: makeBilling(),
-    });
-    const o2 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Customer Dua',
-      deadlineHours: 24,
-      createdAtOverride: baseTime + 15 * 60_000,
-      shoes: [makeShoe('REGLUE', 'Vans')],
-      billing: makeBilling(),
-    });
+    // Create 6 REGLUE orders so #1..#5 are READY in batch and #6 is WAITING
+    const orders = [];
+    for (let i = 0; i < 6; i++) {
+      orders.push(
+        engine.createOrderWithShoes('acc_admin', {
+          customerName: `Customer ${i + 1}`,
+          deadlineHours: 24,
+          createdAtOverride: baseTime + i * 10 * 60_000,
+          shoes: [makeShoe('REGLUE', `Brand-${i + 1}`)],
+          billing: makeBilling(),
+        })
+      );
+    }
 
     const snap = engine.getFullSnapshot();
-    const s1 = snap.shoes.find((s) => s.orderId === o1.order.id)!;
-    const s2 = snap.shoes.find((s) => s.orderId === o2.order.id)!;
-    assert.ok((s1.globalQueueSeq ?? 0) < (s2.globalQueueSeq ?? 0), 'RS-001 wajib memiliki globalQueueSeq lebih kecil dari RS-002');
+    const shoes = orders.map((o) => snap.shoes.find((s) => s.orderId === o.order.id)!);
+    assert.ok((shoes[0].globalQueueSeq ?? 0) < (shoes[1].globalQueueSeq ?? 0), 'RS-001 wajib memiliki globalQueueSeq lebih kecil dari RS-002');
 
-    const buffing1 = snap.assignments.find((a) => a.shoeId === s1.id && a.stageCode === 'BUFFING')!;
-    const bonding1 = snap.assignments.find((a) => a.shoeId === s1.id && a.stageCode === 'BONDING')!;
-    const buffing2 = snap.assignments.find((a) => a.shoeId === s2.id && a.stageCode === 'BUFFING')!;
+    const buffings = shoes.map((s) => snap.assignments.find((a) => a.shoeId === s.id && a.stageCode === 'BUFFING')!);
+    const bonding1 = snap.assignments.find((a) => a.shoeId === shoes[0].id && a.stageCode === 'BONDING')!;
 
-    assert.equal(buffing1.queueNumber, 1);
-    assert.equal(buffing1.status, 'READY', 'Head-of-line RS-001 Buffing harus READY');
-    assert.equal(buffing2.queueNumber, 2);
-    assert.equal(buffing2.status, 'WAITING', 'RS-002 Buffing wajib WAITING karena terkunci di belakang RS-001');
+    for (let i = 0; i < 5; i++) {
+      assert.equal(buffings[i].queueNumber, i + 1);
+      assert.equal(buffings[i].status, 'READY', `Pasang #${i + 1} Buffing dalam batch 5 harus READY`);
+    }
+    assert.equal(buffings[5].queueNumber, 6);
+    assert.equal(buffings[5].status, 'WAITING', 'Pasang #6 Buffing wajib WAITING karena melebihi batch 5 pasang');
     assert.equal(bonding1.status, 'LOCKED', 'RS-001 Bonding wajib LOCKED sebelum Buffing selesai');
 
-    // TEST 2: Teknisi mencoba mengambil RS-002 ketika RS-001 masih READY
+    // TEST 2: Teknisi mencoba mengambil #6 ketika 5 pasang pertama masih READY
     assert.throws(
-      () => engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing2.id }),
+      () => engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[5].id }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'FIFO_VIOLATION'
     );
 
@@ -122,18 +120,18 @@ test('TEST 1, 2, 3, 5: FIFO ordering, FIFO lock rejection, progression to Bondin
       (err: unknown) => err instanceof QueueEngineError && err.code === 'PREVIOUS_STAGE_INCOMPLETE'
     );
 
-    // TEST 3: RS-001 klaim Buffing -> RS-002 menjadi head-of-line READY di Buffing;
+    // TEST 3: RS-001 klaim Buffing -> pasang #6 langsung terbuka READY;
     // lalu RS-001 selesai Buffing + QC Approved -> Bonding RS-001 terbuka READY
-    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing1.id });
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[0].id });
     const afterClaimSnap = engine.getFullSnapshot();
-    const buffing2AfterClaim = afterClaimSnap.assignments.find((a) => a.id === buffing2.id)!;
-    assert.equal(buffing2AfterClaim.status, 'READY', 'RS-002 Buffing terbuka READY sesuai antrean setelah RS-001 diklaim');
+    const buffing6AfterClaim = afterClaimSnap.assignments.find((a) => a.id === buffings[5].id)!;
+    assert.equal(buffing6AfterClaim.status, 'READY', 'Pasang #6 Buffing terbuka READY setelah 1 dari 5 batch diklaim');
 
-    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing1.id });
-    completeWithRequiredPhotos(engine, 'acc_tek_01', buffing1.id, 'Buffing bersih merata.');
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[0].id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', buffings[0].id, 'Buffing bersih merata.');
     const afterQcSnap = engine.qcDecision({
       actorId: 'acc_admin',
-      assignmentId: buffing1.id,
+      assignmentId: buffings[0].id,
       approved: true,
       notes: 'QC Buffing OK',
     });
@@ -332,65 +330,67 @@ test('TEST 6: Mandatory SOP notes & photos validation blocks completion', () => 
   }
 });
 
-test('TEST 7 & Exception HOLD: Supervisor override logs reason/actor/history, and HOLD skips blocked order without deadlocking FIFO', () => {
+test('TEST 7 & Exception HOLD: Supervisor override logs reason/actor/history, and HOLD skips blocked order across 5-pair batch without deadlocking', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
     const t0 = Date.UTC(2026, 5, 1, 9, 0, 0);
-    const o1 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Order A',
-      deadlineHours: 24,
-      createdAtOverride: t0,
-      shoes: [makeShoe('REGLUE', 'Reebok')],
-      billing: makeBilling(),
-    });
-    const o2 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Order B',
-      deadlineHours: 24,
-      createdAtOverride: t0 + 60_000,
-      shoes: [makeShoe('REGLUE', 'Converse')],
-      billing: makeBilling(),
-    });
+    const createdOrders = [];
+    for (let i = 0; i < 6; i++) {
+      createdOrders.push(
+        engine.createOrderWithShoes('acc_admin', {
+          customerName: `Order ${i + 1}`,
+          deadlineHours: 24,
+          createdAtOverride: t0 + i * 60_000,
+          shoes: [makeShoe('REGLUE', `Brand-${i + 1}`)],
+          billing: makeBilling(),
+        })
+      );
+    }
 
     const snap0 = engine.getFullSnapshot();
-    const shoe1 = snap0.shoes.find((s) => s.orderId === o1.order.id)!;
-    const buff1 = snap0.assignments.find((a) => a.orderId === o1.order.id && a.stageCode === 'BUFFING')!;
-    const buff2 = snap0.assignments.find((a) => a.orderId === o2.order.id && a.stageCode === 'BUFFING')!;
+    const shoe1 = snap0.shoes.find((s) => s.orderId === createdOrders[0].order.id)!;
+    const shoe6 = snap0.shoes.find((s) => s.orderId === createdOrders[5].order.id)!;
+    const buff1 = snap0.assignments.find((a) => a.orderId === createdOrders[0].order.id && a.stageCode === 'BUFFING')!;
+    const buff5 = snap0.assignments.find((a) => a.orderId === createdOrders[4].order.id && a.stageCode === 'BUFFING')!;
+    const buff6 = snap0.assignments.find((a) => a.orderId === createdOrders[5].order.id && a.stageCode === 'BUFFING')!;
+
+    assert.equal(buff6.status, 'WAITING');
 
     // Override requires reason
     assert.throws(
-      () => engine.supervisorOverrideQueue({ actorId: 'acc_owner', assignmentId: buff2.id, newQueueNumber: 1, reason: '' }),
+      () => engine.supervisorOverrideQueue({ actorId: 'acc_owner', assignmentId: buff6.id, newQueueNumber: 1, reason: '' }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'REASON_REQUIRED'
     );
 
     // Technician cannot override
     assert.throws(
-      () => engine.supervisorOverrideQueue({ actorId: 'acc_tek_01', assignmentId: buff2.id, newQueueNumber: 1, reason: 'Urgent' }),
+      () => engine.supervisorOverrideQueue({ actorId: 'acc_tek_01', assignmentId: buff6.id, newQueueNumber: 1, reason: 'Urgent' }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_SUPERVISOR_ONLY'
     );
 
-    // Owner promotes Order B (#2 -> #1) with reason
+    // Owner promotes Order 6 (#6 -> #1) with reason -> #6 enters batch READY & #5 moves out to WAITING
     const afterOverride = engine.supervisorOverrideQueue({
       actorId: 'acc_owner',
-      assignmentId: buff2.id,
+      assignmentId: buff6.id,
       newQueueNumber: 1,
       reason: 'Customer VIP butuh selesai sore ini',
     });
-    assert.equal(afterOverride.assignments.find((a) => a.id === buff2.id)!.status, 'READY');
-    assert.equal(afterOverride.assignments.find((a) => a.id === buff1.id)!.status, 'WAITING');
+    assert.equal(afterOverride.assignments.find((a) => a.id === buff6.id)!.status, 'READY');
+    assert.equal(afterOverride.assignments.find((a) => a.id === buff5.id)!.status, 'WAITING');
     assert.equal(afterOverride.queueOverrides.length, 1);
     assert.equal(afterOverride.queueOverrides[0].supervisorId, 'acc_owner');
-    assert.equal(afterOverride.queueOverrides[0].oldQueueNumber, 2);
+    assert.equal(afterOverride.queueOverrides[0].oldQueueNumber, 6);
     assert.equal(afterOverride.queueOverrides[0].newQueueNumber, 1);
 
-    // Put Order B on HOLD -> Order A automatically becomes READY so workshop doesn't deadlock
-    const shoe2 = afterOverride.shoes.find((s) => s.orderId === o2.order.id)!;
+    // Put Order 6 on HOLD -> Order 5 automatically becomes READY again so workshop doesn't deadlock
     const afterHold = engine.supervisorHoldRelease({
       actorId: 'acc_admin',
-      shoeId: shoe2.id,
+      shoeId: shoe6.id,
       queueStatus: 'HOLD',
       reason: 'Menunggu konfirmasi customer terkait kerusakan insole',
     });
-    assert.equal(afterHold.shoes.find((s) => s.id === shoe2.id)!.queueStatus, 'HOLD');
+    assert.equal(afterHold.shoes.find((s) => s.id === shoe6.id)!.queueStatus, 'HOLD');
+    assert.equal(afterHold.assignments.find((a) => a.id === buff5.id)!.status, 'READY');
     assert.equal(afterHold.assignments.find((a) => a.id === buff1.id)!.status, 'READY');
     assert.equal(afterHold.shoes.find((s) => s.id === shoe1.id)!.queueStatus, 'ACTIVE');
   } finally {

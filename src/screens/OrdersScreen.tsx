@@ -2132,6 +2132,18 @@ export const OrdersScreen: React.FC = () => {
           setReceiptShoesOverride(null);
         }}
         title={`Kwitansi POS & WhatsApp • ${receiptOrder?.orderNumber ?? ''}`}
+        plainText={
+          receiptOrder
+            ? buildPlainTextReceipt(
+                receiptOrder,
+                receiptShoesOverride ?? state.shoes.filter((s) => s.orderId === receiptOrder.id),
+                state.printerSettings,
+                activeMember?.displayName ?? 'Kasir'
+              )
+            : undefined
+        }
+        printerSettings={state.printerSettings}
+        onPrintStatus={(msg, tone) => showToast(msg, tone)}
       >
         {receiptOrder && (
           <div className="grid grid-cols-1 gap-6 md:grid-cols-2">

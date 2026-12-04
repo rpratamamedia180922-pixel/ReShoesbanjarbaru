@@ -635,5 +635,163 @@ test('Test H: Supabase cloud backup URL validation & full pre-update order/PIN r
   }
 });
 
+test('Test I: Rp20k standardized wages, Schema v4 non-destructive migration, editable/resettable payroll, 5-pair batch queue, email invite & Owner unrestricted switch', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-v4-suite-'));
+  const dbPath = path.join(tmpDir, 'reshoes_v4.db');
+
+  try {
+    // 1. Seed a v3 DB with legacy 12k/18k/25k/35k rates & 1 existing order
+    const engineV3 = new ProductionQueueEngine(dbPath);
+    let legacyOrderId = '';
+    try {
+      const created = engineV3.createOrderWithShoes('acc_admin', {
+        customerName: 'Legacy V3 Order',
+        deadlineDays: 2,
+        shoes: [makeShoe('REGLUE', 'Nike', 140_000)],
+        billing: makeBilling(140_000),
+      });
+      legacyOrderId = created.order.id;
+    } finally {
+      engineV3.close();
+    }
+
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?').run('3', 'schema_version');
+      const settingsRow = rawDb.prepare('SELECT value_json FROM app_kv WHERE key = ?').get('settings') as { value_json: string };
+      const parsedSettings = JSON.parse(settingsRow.value_json) as Record<string, unknown>;
+      parsedSettings.levelRatesRp = {
+        JUNIOR: 12_000,
+        INTERMEDIATE: 18_000,
+        SENIOR: 25_000,
+        SPECIALIST: 35_000,
+      };
+      rawDb.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(parsedSettings), 'settings');
+    } finally {
+      rawDb.close();
+    }
+
+    // 2. Reopen -> Schema v4 migrates legacy default rates to 20.000 non-destructively while keeping existing orders
+    const engine = new ProductionQueueEngine(dbPath);
+    try {
+      const snap = engine.getFullSnapshot();
+      assert.equal(snap.orders.length, 1);
+      assert.equal(snap.orders[0].id, legacyOrderId);
+      assert.deepEqual(snap.settings.levelRatesRp, {
+        JUNIOR: 20_000,
+        INTERMEDIATE: 20_000,
+        SENIOR: 20_000,
+        SPECIALIST: 20_000,
+      });
+      assert.ok(snap.technicians.every((t) => t.baseWageRateRp === 20_000));
+
+      // 3. Complete a stage, generate payroll, edit earning & edit/reset payroll
+      const shoe = snap.shoes[0];
+      const buffing = snap.assignments.find((a) => a.shoeId === shoe.id && a.stageCode === 'BUFFING')!;
+      engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+      engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+      completeWithRequiredPhotos(engine, 'acc_tek_01', buffing.id, 'Siap QC');
+      const afterQc = engine.qcDecision({
+        actorId: 'acc_admin',
+        assignmentId: buffing.id,
+        approved: true,
+        notes: 'OK',
+      });
+      const earning = afterQc.earnings.find((e) => e.assignmentId === buffing.id)!;
+      assert.ok(earning);
+
+      const periodMonth = earning.periodMonth;
+      const genRes = engine.generateMonthlyPayroll('acc_owner', periodMonth);
+      const payroll = genRes.snapshot.payrolls.find((p) => p.periodMonth === periodMonth && p.technicianId === earning.technicianId)!;
+      assert.ok(payroll);
+
+      // Edit individual earning -> recalculates linked payroll gross & outstanding
+      const afterEarningEdit = engine.updateTechnicianEarning('acc_owner', {
+        earningId: earning.id,
+        amountRp: 45_000,
+        reason: 'Koreksi tarif manual',
+      });
+      const updatedPayrollAfterEarning = afterEarningEdit.payrolls.find((p) => p.id === payroll.id)!;
+      assert.equal(updatedPayrollAfterEarning.grossEarningsRp, 45_000);
+      assert.equal(updatedPayrollAfterEarning.outstandingRp, 45_000);
+
+      // Edit payroll directly (gross, adjustment, paid)
+      const afterPayrollEdit = engine.updatePayrollEntry('acc_owner', {
+        payrollId: payroll.id,
+        grossEarningsRp: 50_000,
+        adjustmentTotalRp: 10_000,
+        totalPaidRp: 20_000,
+        status: 'PARTIALLY_PAID',
+        reason: 'Penyesuaian slip manual',
+      });
+      const editedPayroll = afterPayrollEdit.payrolls.find((p) => p.id === payroll.id)!;
+      assert.equal(editedPayroll.grossEarningsRp, 50_000);
+      assert.equal(editedPayroll.adjustmentTotalRp, 10_000);
+      assert.equal(editedPayroll.totalPaidRp, 20_000);
+      assert.equal(editedPayroll.outstandingRp, 40_000);
+      assert.equal(editedPayroll.status, 'PARTIALLY_PAID');
+
+      // Reset amounts back to DRAFT
+      const afterResetAmounts = engine.resetPayroll('acc_owner', {
+        payrollId: payroll.id,
+        mode: 'RESET_AMOUNTS',
+        reason: 'Reset ke draft',
+      });
+      const resetSlip = afterResetAmounts.payrolls.find((p) => p.id === payroll.id)!;
+      assert.equal(resetSlip.totalPaidRp, 0);
+      assert.equal(resetSlip.adjustmentTotalRp, 0);
+      assert.equal(resetSlip.status, 'DRAFT');
+
+      // Clear slip & verify earning reopened
+      const afterClearSlip = engine.resetPayroll('acc_owner', {
+        payrollId: payroll.id,
+        mode: 'CLEAR_SLIP',
+        reason: 'Hapus slip untuk generate ulang',
+      });
+      assert.equal(afterClearSlip.payrolls.some((p) => p.id === payroll.id), false);
+      assert.equal(afterClearSlip.earnings.find((e) => e.id === earning.id)!.payrollId, null);
+
+      // 4. Email Invite + Login + Owner unrestricted switch
+      const invitedRes = engine.createEmailInvite('acc_owner', {
+        email: 'teknisi.baru@gmail.com',
+        displayName: 'Teknisi Baru Invite',
+        role: 'TECHNICIAN',
+        slotCode: 'TEK-05',
+      });
+      assert.ok(invitedRes.invites.some((i) => i.email === 'teknisi.baru@gmail.com' && i.status === 'PENDING'));
+
+      const inviteLogin = engine.authenticateWithEmail('teknisi.baru@gmail.com');
+      assert.equal(inviteLogin.activatedFromInvite, true);
+      assert.equal(inviteLogin.member.email, 'teknisi.baru@gmail.com');
+      assert.equal(inviteLogin.member.role, 'TECHNICIAN');
+      assert.ok(inviteLogin.snapshot.invites.some((i) => i.email === 'teknisi.baru@gmail.com' && i.status === 'ACCEPTED'));
+
+      // Non-Owner blocked from switching users
+      assert.throws(
+        () => engine.switchMemberForOwner('acc_admin', 'acc_tek_01'),
+        (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_OWNER_ONLY' && err.statusCode === 403
+      );
+
+      // Deactivate target member and verify Owner can STILL switch into them without barriers
+      engine.upsertWorkshopMember('acc_owner', {
+        id: inviteLogin.member.id,
+        email: inviteLogin.member.email,
+        displayName: inviteLogin.member.displayName,
+        role: inviteLogin.member.role,
+        slotCode: inviteLogin.member.slotCode,
+        linkedTechnicianId: inviteLogin.member.linkedTechnicianId,
+        active: false,
+      });
+      const switched = engine.switchMemberForOwner('acc_owner', inviteLogin.member.id);
+      assert.equal(switched.member.id, inviteLogin.member.id);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

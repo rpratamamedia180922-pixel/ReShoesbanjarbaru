@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Bell, Clock, ListChecks, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
 import {
   EmptyStateCard,
@@ -13,7 +13,20 @@ import {
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import { SERVICE_CODE_LABELS, ServiceCode, Shoe } from '../types/models';
-import { formatDate, formatRupiah } from '../utils/formatters';
+import { DeadlineUrgency, formatDate, formatLiveCountdown, formatRupiah } from '../utils/formatters';
+
+function getWaitingCardTone(urgency: DeadlineUrgency, isHeld: boolean): string {
+  if (urgency === 'OVERDUE' || urgency === 'CRITICAL') {
+    return '!bg-red-500/[0.11] border-red-500/60 dark:!bg-red-950/40';
+  }
+  if (isHeld || urgency === 'ON_HOLD') {
+    return '!bg-sky-500/[0.11] border-sky-500/50 dark:!bg-sky-950/35';
+  }
+  if (urgency === 'WARNING') {
+    return '!bg-amber-500/[0.11] border-amber-500/55 dark:!bg-amber-950/35';
+  }
+  return '!bg-emerald-500/[0.06] border-emerald-500/30 dark:!bg-emerald-950/20';
+}
 
 export const WaitingListScreen: React.FC = () => {
   const { state, activeTechnician, isManager, claimAssignment, requestHold, showToast } = useReShoes();
@@ -22,6 +35,12 @@ export const WaitingListScreen: React.FC = () => {
   const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
   const [holdReason, setHoldReason] = useState('');
   const [holdMinutes, setHoldMinutes] = useState(120);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const waitingAssignments = useMemo(() => {
     const activeShoeIds = new Set(
@@ -103,7 +122,7 @@ export const WaitingListScreen: React.FC = () => {
     <div className="space-y-5">
       <SectionHeader
         title="Waiting List Produksi"
-        subtitle="Tahapan siap diklaim FIFO dengan bubble notifikasi per tahap, flag perpindahan tahap, dan pengajuan Hold"
+        subtitle="Terbuka hingga 5 pasang aktif per tahap dengan bubble notifikasi, warna indikator deadline, dan pengajuan Hold"
         action={
           activeTechnician ? (
             <StatusBadge
@@ -189,8 +208,18 @@ export const WaitingListScreen: React.FC = () => {
               (hr) => hr.shoeId === a.shoeId && hr.status === 'PENDING'
             );
 
+            const countdown = formatLiveCountdown(
+              shoe?.deadlineMillis ?? a.deadlineMillis,
+              nowTick,
+              shoe?.queueStatus,
+              state.settings.deadlineWarningHours,
+              state.settings.deadlineCriticalHours,
+              false
+            );
+            const cardTone = getWaitingCardTone(countdown.urgency, Boolean(isHeld));
+
             return (
-              <ReShoesCard key={a.id} className="flex flex-col justify-between gap-2.5 p-3 sm:p-3.5">
+              <ReShoesCard key={a.id} className={`flex flex-col justify-between gap-2.5 p-3 sm:p-3.5 ${cardTone}`}>
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -268,7 +297,7 @@ export const WaitingListScreen: React.FC = () => {
                       {isHeld
                         ? 'Sedang Hold'
                         : !isReady
-                          ? 'Menunggu Giliran (FIFO)'
+                          ? 'Menunggu Batch (5 Pasang)'
                           : hasSkill || isManager
                             ? 'Ambil Tahap'
                             : 'Butuh Skill Lain'}

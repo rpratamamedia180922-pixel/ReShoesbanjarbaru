@@ -611,7 +611,7 @@ Silakan hubungi admin ReShoes untuk pengambilan/pengiriman.`,
 export function createDefaultPrinterSettings(now = Date.now()): PrinterReceiptSettings {
   return {
     id: 'default_printer_receipt',
-    connectionType: 'BROWSER_PRINT',
+    connectionType: 'THERMAL_BRIDGE',
     printerDeviceLabel: 'Thermal Printer 58mm',
     paperWidthMm: 58,
     fontSize: 'NORMAL',
@@ -634,10 +634,10 @@ export function createDefaultPrinterSettings(now = Date.now()): PrinterReceiptSe
 }
 
 export const DEFAULT_TECHNICIAN_LEVEL_RATES_RP: Record<TechnicianLevelCode, number> = {
-  JUNIOR: 12_000,
-  INTERMEDIATE: 18_000,
-  SENIOR: 25_000,
-  SPECIALIST: 35_000,
+  JUNIOR: 20_000,
+  INTERMEDIATE: 20_000,
+  SENIOR: 20_000,
+  SPECIALIST: 20_000,
 };
 
 export function createDefaultTechnicians(now = Date.now()): Technician[] {
