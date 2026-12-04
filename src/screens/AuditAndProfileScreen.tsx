@@ -859,7 +859,7 @@ export const AuditAndProfileScreen: React.FC = () => {
           </p>
         </div>
         <div className="text-right">
-          <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.0.0</div>
+          <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.1.0 (Web + Cloud)</div>
           <div className="text-[11px] text-[var(--text-muted)]">Created by Rio Pratama</div>
         </div>
       </ReShoesCard>

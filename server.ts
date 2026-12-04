@@ -278,7 +278,14 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
 }
 
 app.get(['/api/health', '/api/health/', '/healthz'], (_req, res) => {
-  res.json({ ok: true, clients: wsClients.size, timestamp: Date.now() });
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json({
+    ok: true,
+    version: '1.1.0',
+    buildTag: queueEngine.getAppBuildTag(),
+    clients: wsClients.size,
+    timestamp: Date.now(),
+  });
 });
 
 app.get('/api/auth/accounts', (_req, res) => {
@@ -1236,11 +1243,20 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.use('/api', (_req, res) => {
       res.status(404).json({ error: 'Endpoint API tidak ditemukan.', code: 'NOT_FOUND' });
     });
     app.get('/{*splat}', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

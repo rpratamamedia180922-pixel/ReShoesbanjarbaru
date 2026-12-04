@@ -143,7 +143,7 @@ const MAX_CONCURRENT_READY_PER_STAGE = 5;
 const LEGACY_DEFAULT_LEVEL_RATES = new Set([12_000, 18_000, 25_000, 35_000]);
 
 const CURRENT_APP_SCHEMA_VERSION = 4;
-const CURRENT_APP_BUILD_TAG = '2026.12.04-r1';
+const CURRENT_APP_BUILD_TAG = '2026.12.04-r2';
 
 export class ProductionQueueEngine {
   private db: DatabaseSync;

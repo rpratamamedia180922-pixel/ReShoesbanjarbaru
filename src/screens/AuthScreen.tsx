@@ -383,7 +383,7 @@ export const AuthScreen: React.FC = () => {
         )}
 
         <footer className="border-t border-[var(--divider-subtle)] pt-4 text-center text-[11px] text-[var(--text-muted)]">
-          ReShoes Banjarbaru • Workshop Operations &amp; Financial OS • Created by <span className="font-semibold text-[var(--text-secondary)]">Rio Pratama</span>
+          ReShoes Banjarbaru v1.1.0 (Web + Cloud) • Workshop Operations &amp; Financial OS • Created by <span className="font-semibold text-[var(--text-secondary)]">Rio Pratama</span>
         </footer>
       </div>
     </div>
