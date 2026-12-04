@@ -27,3 +27,9 @@ app/google-services.json
 /android/app/src/main/assets
 /android/app/src/main/res/mipmap-*
 *.apk
+*.db
+*.db-wal
+*.db-shm
+/backups
+1111111*
+

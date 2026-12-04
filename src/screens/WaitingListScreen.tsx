@@ -23,19 +23,22 @@ export const WaitingListScreen: React.FC = () => {
   const [holdReason, setHoldReason] = useState('');
   const [holdMinutes, setHoldMinutes] = useState(120);
 
-  const waitingAssignments = useMemo(
-    () =>
-      state.assignments
-        .filter((a) => !a.archived && (a.status === 'READY' || a.status === 'WAITING'))
-        .sort((a, b) => {
-          if (a.status !== b.status) return a.status === 'READY' ? -1 : 1;
-          const qa = a.queueNumber ?? 999999;
-          const qb = b.queueNumber ?? 999999;
-          if (qa !== qb) return qa - qb;
-          return a.createdAt - b.createdAt;
-        }),
-    [state.assignments]
-  );
+  const waitingAssignments = useMemo(() => {
+    const activeShoeIds = new Set(
+      state.shoes
+        .filter((s) => !s.archived && s.status !== 'COMPLETED' && s.status !== 'ARCHIVED' && s.queueStatus !== 'COMPLETED')
+        .map((s) => s.id)
+    );
+    return state.assignments
+      .filter((a) => !a.archived && activeShoeIds.has(a.shoeId) && (a.status === 'READY' || a.status === 'WAITING'))
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'READY' ? -1 : 1;
+        const qa = a.queueNumber ?? 999999;
+        const qb = b.queueNumber ?? 999999;
+        if (qa !== qb) return qa - qb;
+        return a.createdAt - b.createdAt;
+      });
+  }, [state.assignments, state.shoes]);
 
   const stageBubbleCounts = useMemo(() => {
     const map = new Map<string, { stageName: string; total: number; transitionCount: number }>();
@@ -187,32 +190,16 @@ export const WaitingListScreen: React.FC = () => {
             );
 
             return (
-              <ReShoesCard key={a.id} className="flex flex-col justify-between gap-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
+              <ReShoesCard key={a.id} className="flex flex-col justify-between gap-2.5 p-3 sm:p-3.5">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {shoe?.queueCode && (
-                        <StatusBadge label={shoe.queueCode} tone="gold" />
-                      )}
-                      {typeof a.queueNumber === 'number' && (
-                        <StatusBadge label={`FIFO #${a.queueNumber}`} tone={isReady ? 'success' : 'neutral'} />
-                      )}
-                      <span className="font-mono-num text-sm font-extrabold">{a.shoeCode}</span>
+                      {shoe?.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
+                      <span className="font-mono-num text-xs font-extrabold">
+                        #{a.queueNumber ?? '-'} · {a.shoeCode}
+                      </span>
                       <StatusBadge label={a.stageName} tone="purple" />
-                      <StatusBadge
-                        label={isHeld ? 'On Hold' : isReady ? 'Siap Diambil' : 'Menunggu Giliran'}
-                        tone={isHeld ? 'error' : isReady ? 'success' : 'warning'}
-                      />
                       <TransitionFlagDot active={Boolean(shoe?.stageTransitionFlag)} />
-                      {a.requireQc && <StatusBadge label="Perlu QC" tone="warning" />}
-                    </div>
-                    <div className="mt-1 text-xs font-semibold text-[var(--text-primary)]">
-                      {a.shoeSummary || a.serviceName}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      {a.orderNumber} • {a.serviceName}
-                    </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
                       <LiveDeadlineBadge
                         deadlineMillis={shoe?.deadlineMillis ?? a.deadlineMillis}
                         queueStatus={shoe?.queueStatus}
@@ -220,28 +207,32 @@ export const WaitingListScreen: React.FC = () => {
                         criticalHours={state.settings.deadlineCriticalHours}
                         slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
                       />
-                      {hasPendingHold && (
-                        <StatusBadge label="Pengajuan Hold Pending" tone="warning" />
+                      {(isHeld || hasPendingHold) && (
+                        <StatusBadge label={isHeld ? 'Hold' : 'Hold Pending'} tone={isHeld ? 'error' : 'warning'} />
                       )}
                     </div>
+                    <div className="mt-1 truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {a.shoeSummary || a.serviceName}
+                      <span className="font-normal text-[var(--text-secondary)]"> · {a.orderNumber}</span>
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <div className="font-mono-num text-sm font-extrabold text-[var(--success)]">
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono-num text-xs font-extrabold text-[var(--success)]">
                       {formatRupiah(a.wageSnapshotRp)}
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">Upah tahap</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{a.estimatedMinutes} mnt</div>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-3 text-xs">
-                  <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
                     <span className="inline-flex items-center gap-1">
-                      <Wrench className="h-3.5 w-3.5" />
+                      <Wrench className="h-3 w-3" />
                       {SERVICE_CODE_LABELS[a.requiredSkill]}
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <Clock className="h-3.5 w-3.5" />
-                      {a.estimatedMinutes} mnt • DL {formatDate(shoe?.deadlineMillis ?? a.deadlineMillis)}
+                      <Clock className="h-3 w-3" />
+                      DL {formatDate(shoe?.deadlineMillis ?? a.deadlineMillis)}
                     </span>
                   </div>
 

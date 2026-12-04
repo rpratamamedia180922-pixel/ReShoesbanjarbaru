@@ -1,17 +1,26 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarRange,
   CheckCircle2,
+  Cloud,
+  Copy,
   Database,
+  Download,
+  Eye,
+  EyeOff,
   History,
+  KeyRound,
   LogOut,
   Monitor,
   Moon,
   Plus,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Sparkles,
   Sun,
   Trash2,
+  Upload,
   UserPlus,
 } from 'lucide-react';
 import {
@@ -25,8 +34,19 @@ import {
   TableColumn,
 } from '../components/SharedComponents';
 import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
-import { useReShoes } from '../store/ReShoesContext';
-import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod } from '../types/models';
+import {
+  downloadBackupFromGoogleDrive,
+  DriveBackupFileEntry,
+  listDriveBackups,
+  uploadBackupToGoogleDrive,
+} from '../services/googleWorkspace';
+import {
+  DatabasePersistenceInfo,
+  SupabaseBackupStatusInfo,
+  SupabaseBackupSummary,
+  useReShoes,
+} from '../store/ReShoesContext';
+import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod, WorkshopMember } from '../types/models';
 import { formatDateTime } from '../utils/formatters';
 
 export const AuditAndProfileScreen: React.FC = () => {
@@ -37,11 +57,20 @@ export const AuditAndProfileScreen: React.FC = () => {
     isManager,
     setAppearanceMode,
     logout,
-    inviteWorkshopMember,
+    setMemberPin,
+    createWorkshopMember,
     toggleMemberActive,
     deleteMember,
     updateSystemSettings,
+    getDatabasePersistenceInfo,
+    createDatabaseBackupCheckpoint,
+    exportDatabaseBackup,
+    restoreDatabaseBackup,
+    getSupabaseBackupStatus,
+    pushSupabaseBackup,
+    restoreFromSupabaseBackup,
     loadDemoWorkshopData,
+    loadFullMonthSimulationData,
     clearAllOperationalData,
     isStandaloneApp,
     serverUrl,
@@ -60,8 +89,37 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [inviteName, setInviteName] = useState('');
   const [inviteRole, setInviteRole] = useState<AppRole>('TECHNICIAN');
   const [inviteSlot, setInviteSlot] = useState('TEK-05');
-  const [invitePin, setInvitePin] = useState('123456');
+  const [invitePin, setInvitePin] = useState('');
   const [inviteTechId, setInviteTechId] = useState('');
+
+  const [pinTarget, setPinTarget] = useState<WorkshopMember | null>(null);
+  const [newPinValue, setNewPinValue] = useState('');
+  const [confirmNewPinValue, setConfirmNewPinValue] = useState('');
+  const [showModalPin, setShowModalPin] = useState(false);
+  const [savingPin, setSavingPin] = useState(false);
+
+  const [dbInfo, setDbInfo] = useState<DatabasePersistenceInfo | null>(null);
+  const [loadingDbInfo, setLoadingDbInfo] = useState(false);
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseBackupStatusInfo | null>(null);
+  const [loadingSupabase, setLoadingSupabase] = useState(false);
+  const [pushingSupabase, setPushingSupabase] = useState(false);
+  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
+  const [supabaseSqlModalOpen, setSupabaseSqlModalOpen] = useState(false);
+  const [pendingSupabaseRestore, setPendingSupabaseRestore] = useState<SupabaseBackupSummary | null>(null);
+  const [restoringSupabase, setRestoringSupabase] = useState(false);
+
+  const [pendingRestorePayload, setPendingRestorePayload] = useState<{
+    fileName: string;
+    ordersCount: number;
+    shoesCount: number;
+    raw: unknown;
+  } | null>(null);
+  const [restoringDb, setRestoringDb] = useState(false);
+  const [driveBackingUp, setDriveBackingUp] = useState(false);
+  const [driveBackupModalOpen, setDriveBackupModalOpen] = useState(false);
+  const [driveBackups, setDriveBackups] = useState<DriveBackupFileEntry[]>([]);
+  const [loadingDriveBackups, setLoadingDriveBackups] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const [settingsDraft, setSettingsDraft] = useState<{
     shopName?: string;
@@ -70,6 +128,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     driveRootFolderId?: string;
     googleSheetId?: string;
     slaIncludeHoldTime?: boolean;
+    autoBackupSupabase?: boolean;
     deadlineWarningDays?: number;
     deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
@@ -80,6 +139,7 @@ export const AuditAndProfileScreen: React.FC = () => {
   const driveRootFolderId = settingsDraft.driveRootFolderId ?? state.settings.driveRootFolderId ?? '';
   const googleSheetId = settingsDraft.googleSheetId ?? state.settings.googleSheetId ?? '';
   const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
+  const autoBackupSupabase = settingsDraft.autoBackupSupabase ?? state.settings.autoBackupSupabase ?? true;
   const deadlineWarningDays =
     settingsDraft.deadlineWarningDays ??
     Math.max(0.5, Math.round(((state.settings.deadlineWarningHours ?? 24) / 24) * 10) / 10);
@@ -89,10 +149,205 @@ export const AuditAndProfileScreen: React.FC = () => {
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [demoConfirmMode, setDemoConfirmMode] = useState<'quick' | 'month' | null>(null);
+  const [simulatingMonth, setSimulatingMonth] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
   const [auditQuery, setAuditQuery] = useState('');
 
   const activeAccountCount = state.members.filter((m) => m.active).length;
+
+  useEffect(() => {
+    if (!isManager) return;
+    let active = true;
+    const load = async () => {
+      setLoadingDbInfo(true);
+      const res = await getDatabasePersistenceInfo();
+      if (active && res.ok && res.info) {
+        setDbInfo(res.info);
+      }
+      if (active) setLoadingDbInfo(false);
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [getDatabasePersistenceInfo, isManager, state.orders.length, state.shoes.length]);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    let active = true;
+    const loadSupa = async () => {
+      setLoadingSupabase(true);
+      const res = await getSupabaseBackupStatus();
+      if (active && res.ok && res.status) {
+        setSupabaseStatus(res.status);
+      }
+      if (active) setLoadingSupabase(false);
+    };
+    void loadSupa();
+    return () => {
+      active = false;
+    };
+  }, [getSupabaseBackupStatus, isOwner]);
+
+  const handleRefreshDbInfo = async () => {
+    setLoadingDbInfo(true);
+    const res = await getDatabasePersistenceInfo();
+    setLoadingDbInfo(false);
+    if (res.ok && res.info) {
+      setDbInfo(res.info);
+      showToast('Status ketahanan database diperbarui.', 'success');
+    } else if (res.error) {
+      showToast(res.error, 'error');
+    }
+    if (isOwner) {
+      setLoadingSupabase(true);
+      const supaRes = await getSupabaseBackupStatus();
+      setLoadingSupabase(false);
+      if (supaRes.ok && supaRes.status) {
+        setSupabaseStatus(supaRes.status);
+      }
+    }
+  };
+
+  const handlePushSupabaseBackup = async () => {
+    setPushingSupabase(true);
+    const res = await pushSupabaseBackup('pre_update');
+    setPushingSupabase(false);
+    if (res.ok && res.status) {
+      setSupabaseStatus(res.status);
+    } else {
+      const statusRes = await getSupabaseBackupStatus();
+      if (statusRes.ok && statusRes.status) {
+        setSupabaseStatus(statusRes.status);
+        if (statusRes.status.needsTableSetup) {
+          setSupabaseSqlModalOpen(true);
+        }
+      }
+    }
+  };
+
+  const handleOpenSupabaseRestoreModal = async () => {
+    setSupabaseModalOpen(true);
+    setLoadingSupabase(true);
+    const res = await getSupabaseBackupStatus();
+    setLoadingSupabase(false);
+    if (res.ok && res.status) {
+      setSupabaseStatus(res.status);
+    }
+  };
+
+  const handleCopySupabaseSql = async () => {
+    const sql = supabaseStatus?.setupSql;
+    if (!sql) return;
+    try {
+      await navigator.clipboard.writeText(sql);
+      showToast('SQL tabel backup Supabase berhasil disalin.', 'success');
+    } catch {
+      setSupabaseSqlModalOpen(true);
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    const res = await exportDatabaseBackup();
+    if (!res.ok || !res.backup) return;
+    const jsonText = JSON.stringify(res.backup, null, 2);
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `reshoes-database-backup-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    void handleRefreshDbInfo();
+  };
+
+  const handleCreateCheckpoint = async () => {
+    const res = await createDatabaseBackupCheckpoint();
+    if (res.ok && res.info) {
+      setDbInfo(res.info);
+    }
+  };
+
+  const handleUploadBackupToDrive = async () => {
+    setDriveBackingUp(true);
+    try {
+      const res = await exportDatabaseBackup();
+      if (!res.ok || !res.backup) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+      const uploaded = await uploadBackupToGoogleDrive(res.backup, `reshoes-database-backup-${stamp}.json`);
+      showToast(`Backup tersimpan di Google Drive: ${uploaded.name}`, 'success');
+      void handleRefreshDbInfo();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mencadangkan ke Google Drive.', 'error');
+    } finally {
+      setDriveBackingUp(false);
+    }
+  };
+
+  const handleOpenDriveRestoreModal = async () => {
+    setDriveBackupModalOpen(true);
+    setLoadingDriveBackups(true);
+    try {
+      const files = await listDriveBackups();
+      setDriveBackups(files);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal memuat daftar backup Google Drive.', 'error');
+    } finally {
+      setLoadingDriveBackups(false);
+    }
+  };
+
+  const handlePickDriveBackup = async (entry: DriveBackupFileEntry) => {
+    setLoadingDriveBackups(true);
+    try {
+      const parsed = (await downloadBackupFromGoogleDrive(entry.id)) as {
+        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
+      };
+      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
+        showToast('File backup Google Drive tidak valid.', 'error');
+        return;
+      }
+      setDriveBackupModalOpen(false);
+      setPendingRestorePayload({
+        fileName: entry.name,
+        ordersCount: parsed.snapshot.orders.length,
+        shoesCount: parsed.snapshot.shoes.length,
+        raw: parsed,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengunduh backup dari Google Drive.', 'error');
+    } finally {
+      setLoadingDriveBackups(false);
+    }
+  };
+
+  const handleSelectRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
+      };
+      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
+        showToast('File JSON bukan backup ReShoes yang valid.', 'error');
+        return;
+      }
+      setPendingRestorePayload({
+        fileName: file.name,
+        ordersCount: parsed.snapshot.orders.length,
+        shoesCount: parsed.snapshot.shoes.length,
+        raw: parsed,
+      });
+    } catch {
+      showToast('Gagal membaca file JSON backup.', 'error');
+    }
+  };
 
   const filteredAuditLogs = useMemo(() => {
     const q = auditQuery.trim().toLowerCase();
@@ -107,7 +362,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       ) {
         return false;
       }
-      if (auditFilter === 'SYSTEM' && !['WorkshopMember', 'SystemSettings', 'ArchiveBatch'].includes(log.entityType)) {
+      if (auditFilter === 'SYSTEM' && !['WorkshopMember', 'SystemSettings', 'ArchiveBatch', 'System'].includes(log.entityType)) {
         return false;
       }
       if (!q) return true;
@@ -129,6 +384,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       driveRootFolderId: driveRootFolderId.trim() || null,
       googleSheetId: googleSheetId.trim() || null,
       slaIncludeHoldTime,
+      autoBackupSupabase,
       deadlineWarningHours: Math.max(6, Math.round((deadlineWarningDays || 1) * 24)),
       deadlineCriticalHours: Math.max(3, Math.round((deadlineCriticalDays || 0.5) * 24)),
       wagePolicyMethod,
@@ -136,27 +392,52 @@ export const AuditAndProfileScreen: React.FC = () => {
     setSettingsDraft({});
   };
 
-  const handleCreateMember = (e: React.FormEvent) => {
+  const handleCreateMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inviteName.trim() || !inviteEmail.trim()) {
       showToast('Nama tampilan dan email wajib diisi.', 'warning');
       return;
     }
-    const res = inviteWorkshopMember({
+    if (!/^\d{4,8}$/.test(invitePin.trim())) {
+      showToast('PIN akun baru wajib 4–8 digit angka.', 'warning');
+      return;
+    }
+    const res = await createWorkshopMember({
       email: inviteEmail,
       displayName: inviteName,
       role: inviteRole,
       slotCode: inviteSlot || (inviteRole === 'ADMIN' ? 'ADM-01' : 'TEK-05'),
       linkedTechnicianId: inviteTechId || null,
-      pinCode: invitePin,
+      pin: invitePin.trim(),
     });
-    if (!res.ok) {
-      showToast(res.error ?? 'Gagal menambahkan akun workshop.', 'error');
-      return;
-    }
+    if (!res.ok) return;
     setInviteOpen(false);
     setInviteEmail('');
     setInviteName('');
+    setInvitePin('');
+  };
+
+  const handleSaveMemberPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinTarget) return;
+    const cleaned = newPinValue.trim();
+    if (!/^\d{4,8}$/.test(cleaned)) {
+      showToast('PIN wajib terdiri dari 4–8 digit angka.', 'warning');
+      return;
+    }
+    if (cleaned !== confirmNewPinValue.trim()) {
+      showToast('Konfirmasi PIN tidak cocok.', 'warning');
+      return;
+    }
+    setSavingPin(true);
+    const res = await setMemberPin(pinTarget.id, cleaned);
+    setSavingPin(false);
+    if (res.ok) {
+      setPinTarget(null);
+      setNewPinValue('');
+      setConfirmNewPinValue('');
+      setShowModalPin(false);
+    }
   };
 
   const auditColumns: TableColumn<AuditLog>[] = [
@@ -214,7 +495,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">{activeMember?.email}</p>
                 <p className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                  Slot: {activeMember?.slotCode} • PIN: {activeMember?.pinCode}
+                  Slot: {activeMember?.slotCode} • {activeMember?.hasPin ? 'PIN Terlindungi' : 'PIN Belum Diatur'}
                 </p>
               </div>
             </div>
@@ -222,7 +503,7 @@ export const AuditAndProfileScreen: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-3">
-            <span className="text-xs text-[var(--text-muted)]">Sesi aktif tersimpan lokal di browser</span>
+            <span className="text-xs text-[var(--text-muted)]">Sesi aktif terverifikasi server (memori aman)</span>
             <button
               type="button"
               onClick={logout}
@@ -302,33 +583,56 @@ export const AuditAndProfileScreen: React.FC = () => {
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                 >
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-bold">{m.displayName}</span>
                       <StatusBadge label={m.slotCode} tone="neutral" />
                       <StatusBadge label={APP_ROLE_LABELS[m.role]} tone={m.role === 'OWNER' ? 'gold' : 'info'} />
+                      {m.hasPin ? (
+                        <StatusBadge label="PIN Aktif" tone="success" />
+                      ) : (
+                        <StatusBadge label="Belum Diatur" tone="warning" />
+                      )}
                       {!m.active && <StatusBadge label="Nonaktif" tone="error" />}
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      {m.email} • PIN {m.pinCode}
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      {m.email}
+                      {m.pinUpdatedAt ? ` · PIN diperbarui ${formatDateTime(m.pinUpdatedAt)}` : ''}
                     </div>
                   </div>
-                  {isOwner && m.id !== activeMember?.id && (
-                    <div className="flex items-center gap-1.5">
+                  {isOwner && (
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => toggleMemberActive(m.id)}
-                        className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                        onClick={() => {
+                          setPinTarget(m);
+                          setNewPinValue('');
+                          setConfirmNewPinValue('');
+                          setShowModalPin(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--brand-gold)] hover:opacity-90"
                       >
-                        {m.active ? 'Nonaktifkan' : 'Aktifkan'}
+                        <KeyRound className="h-3 w-3" />
+                        {m.hasPin ? 'Ubah PIN' : 'Atur PIN'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => deleteMember(m.id)}
-                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:text-[var(--error)]"
-                        title="Hapus akun"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {m.id !== activeMember?.id && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void toggleMemberActive(m.id)}
+                            className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                          >
+                            {m.active ? 'Nonaktifkan' : 'Aktifkan'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteMember(m.id)}
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:text-[var(--error)]"
+                            title="Hapus akun"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -440,6 +744,14 @@ export const AuditAndProfileScreen: React.FC = () => {
                 />
                 <span>Hitung waktu Hold ke durasi SLA (jika tidak dicentang, waktu Hold dikecualikan dari SLA)</span>
               </label>
+              <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={autoBackupSupabase}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoBackupSupabase: e.target.checked }))}
+                />
+                <span>Auto-backup data order &amp; PIN ke Supabase secara berkala dan sebelum update aplikasi</span>
+              </label>
               <div className="flex justify-end pt-1">
                 <button
                   type="submit"
@@ -549,41 +861,263 @@ export const AuditAndProfileScreen: React.FC = () => {
         </ReShoesCard>
       )}
 
-      {/* Demo Data Simulator & Data Reset */}
+      {/* Database Persistence, Backup & Restore + Simulator */}
       {isManager && (
-        <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)] text-[var(--warning)]">
-              <Database className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-extrabold">Simulator Data Workshop & Reset Lokal</h3>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Muat contoh data operasional lengkap (Order POS, Tahapan, QC, Upah, OPEX) atau kosongkan transaksi untuk mulai bersih.
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={loadDemoWorkshopData}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#E5B339] px-4 py-2 text-xs font-extrabold text-[#101C28]"
-            >
-              <Sparkles className="h-4 w-4" />
-              Muat Data Demo Workshop
-            </button>
-            {isOwner && (
+        <div className="space-y-4">
+          <ReShoesCard className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success)]">
+                  <Database className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-extrabold">Ketahanan Database &amp; Backup Update</h3>
+                    <StatusBadge
+                      label={dbInfo ? `Skema v${dbInfo.schemaVersion}` : 'SQLite WAL'}
+                      tone="success"
+                    />
+                  </div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">
+                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan PIN tetap utuh.
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setClearConfirmOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-4 py-2 text-xs font-bold text-[var(--error)]"
+                onClick={() => void handleRefreshDbInfo()}
+                disabled={loadingDbInfo}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 font-semibold"
               >
-                <Trash2 className="h-4 w-4" />
-                Reset Semua Transaksi
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingDbInfo ? 'animate-spin' : ''}`} />
+                Periksa DB
               </button>
+            </div>
+
+            {dbInfo && (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Order Tersimpan</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.orders}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Sepatu</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.shoes}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Tahapan WO</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.assignments}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Customer &amp; Upah</div>
+                  <div className="font-mono-num text-sm font-extrabold">
+                    {dbInfo.counts.customers} / {dbInfo.counts.earnings}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Backup Pengaman</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.backupsCount} file</div>
+                </div>
+              </div>
             )}
-          </div>
-        </ReShoesCard>
+
+            {isOwner && (
+              <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+                {/* Supabase Pre-Update Cloud Backup Block */}
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-[var(--text-primary)]">Backup Cloud Supabase (Pra-Update)</span>
+                        <StatusBadge
+                          label={
+                            !supabaseStatus?.configured
+                              ? 'Belum Disetel'
+                              : supabaseStatus.needsTableSetup
+                                ? 'Perlu Tabel SQL'
+                                : supabaseStatus.reachable
+                                  ? 'Terhubung'
+                                  : 'Cek Koneksi'
+                          }
+                          tone={
+                            supabaseStatus?.configured && supabaseStatus.reachable && !supabaseStatus.needsTableSetup
+                              ? 'success'
+                              : 'warning'
+                          }
+                        />
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        {supabaseStatus?.configured ? (
+                          supabaseStatus.reachable ? (
+                            <>
+                              Host <span className="font-mono-num font-semibold">{supabaseStatus.maskedUrl}</span> ·{' '}
+                              <span className="font-mono-num font-bold">{supabaseStatus.backups.length}</span> snapshot tersimpan
+                              {supabaseStatus.backups[0]
+                                ? ` · Terakhir ${formatDateTime(Date.parse(supabaseStatus.backups[0].createdAt) || 0)} (${supabaseStatus.backups[0].ordersCount} order)`
+                                : ''}
+                              .
+                            </>
+                          ) : (
+                            supabaseStatus.error || 'Menghubungkan ke Supabase...'
+                          )
+                        ) : (
+                          'Atur SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di menu Secrets server agar order & PIN otomatis dicadangkan sebelum update aplikasi.'
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {supabaseStatus?.configured && !supabaseStatus.needsTableSetup && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={pushingSupabase}
+                            onClick={() => void handlePushSupabaseBackup()}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--success)] px-3 py-2 font-bold text-white disabled:opacity-60"
+                          >
+                            <Cloud className="h-3.5 w-3.5" />
+                            {pushingSupabase ? 'Mencadangkan...' : 'Backup ke Supabase'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loadingSupabase}
+                            onClick={() => void handleOpenSupabaseRestoreModal()}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            Pulihkan Supabase
+                          </button>
+                        </>
+                      )}
+                      {(!supabaseStatus?.configured || supabaseStatus?.needsTableSetup) && (
+                        <button
+                          type="button"
+                          onClick={() => setSupabaseSqlModalOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          Panduan &amp; SQL Supabase
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    Opsi cadangan lokal &amp; Google Drive: checkpoint server, unduh `.json`, atau simpan ke Drive.
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      ref={restoreInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={(e) => void handleSelectRestoreFile(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateCheckpoint()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-bold"
+                    >
+                      <Database className="h-3.5 w-3.5 text-[var(--success)]" />
+                      Checkpoint (.db)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={driveBackingUp}
+                      onClick={() => void handleUploadBackupToDrive()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)] px-3 py-2 font-bold text-[var(--info)] disabled:opacity-60"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      {driveBackingUp ? 'Mengunggah...' : 'Simpan ke Drive'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenDriveRestoreModal()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      Pulihkan Drive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadBackup()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 font-bold text-[var(--text-inverted)]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Unduh Backup (.json)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => restoreInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-secondary)] px-3.5 py-2 font-bold"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Pulihkan File (.json)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </ReShoesCard>
+
+          <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)] text-[var(--warning)]">
+                <Sparkles className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold">Simulator Data Workshop &amp; Reset Lokal</h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Muat data dummy 1 bulan penuh (30 hari order, antrean FIFO, QC, upah, payroll &amp; OPEX) atau demo cepat 3 order untuk uji alur workshop.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={simulatingMonth}
+                onClick={() => {
+                  if (state.orders.length > 0) {
+                    setDemoConfirmMode('month');
+                  } else {
+                    setSimulatingMonth(true);
+                    void loadFullMonthSimulationData(false).finally(() => setSimulatingMonth(false));
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#E5B339] px-3.5 py-2 text-xs font-extrabold text-[#101C28] disabled:opacity-60"
+              >
+                <CalendarRange className="h-4 w-4" />
+                {simulatingMonth ? 'Memuat Simulasi...' : 'Simulasi 1 Bulan (30 Hari)'}
+              </button>
+              <button
+                type="button"
+                disabled={simulatingMonth}
+                onClick={() => {
+                  if (state.orders.length > 0) {
+                    setDemoConfirmMode('quick');
+                  } else {
+                    void loadDemoWorkshopData(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] disabled:opacity-60"
+              >
+                <Sparkles className="h-4 w-4 text-[var(--brand-gold)]" />
+                Demo Cepat (3 Order)
+              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setClearConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-4 py-2 text-xs font-bold text-[var(--error)]"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Reset Semua Transaksi
+                </button>
+              )}
+            </div>
+          </ReShoesCard>
+        </div>
       )}
 
       {/* Audit Log Feed */}
@@ -644,7 +1178,7 @@ export const AuditAndProfileScreen: React.FC = () => {
         title="Tambah Akun Slot Workshop"
         maxWidthClass="max-w-md"
       >
-        <form onSubmit={handleCreateMember} className="space-y-3 text-xs">
+        <form onSubmit={(e) => void handleCreateMember(e)} className="space-y-3 text-xs">
           <div>
             <label className="mb-1 block font-semibold">Nama Tampilan</label>
             <input
@@ -692,12 +1226,16 @@ export const AuditAndProfileScreen: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block font-semibold">PIN 6-Digit</label>
+              <label className="mb-1 block font-semibold">PIN Login (4–8 digit)</label>
               <input
-                type="text"
-                maxLength={6}
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                required
+                maxLength={8}
                 value={invitePin}
-                onChange={(e) => setInvitePin(e.target.value)}
+                onChange={(e) => setInvitePin(e.target.value.replace(/\D/g, ''))}
+                placeholder="Wajib 4–8 angka"
                 className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
             </div>
@@ -736,6 +1274,351 @@ export const AuditAndProfileScreen: React.FC = () => {
         </form>
       </ModalDialog>
 
+      {/* Owner Set/Change Member PIN Modal */}
+      <ModalDialog
+        open={Boolean(pinTarget)}
+        onClose={() => setPinTarget(null)}
+        title={`Atur PIN — ${pinTarget?.displayName ?? ''}`}
+        maxWidthClass="max-w-sm"
+      >
+        {pinTarget && (
+          <form onSubmit={(e) => void handleSaveMemberPin(e)} className="space-y-3 text-xs">
+            <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+              <div className="font-bold">{pinTarget.displayName}</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {pinTarget.slotCode} · {APP_ROLE_LABELS[pinTarget.role]}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">PIN Baru (4–8 digit angka)</label>
+              <div className="relative">
+                <input
+                  type={showModalPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={8}
+                  value={newPinValue}
+                  onChange={(e) => setNewPinValue(e.target.value.replace(/\D/g, ''))}
+                  placeholder="••••••"
+                  autoFocus
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 pr-9 tracking-widest"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowModalPin((p) => !p)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+                >
+                  {showModalPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Konfirmasi PIN Baru</label>
+              <input
+                type={showModalPin ? 'text' : 'password'}
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={8}
+                value={confirmNewPinValue}
+                onChange={(e) => setConfirmNewPinValue(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••••"
+                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 tracking-widest"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPinTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingPin}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {savingPin ? 'Menyimpan...' : 'Simpan PIN'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Restore Backup Confirmation Modal */}
+      <ModalDialog
+        open={Boolean(pendingRestorePayload)}
+        onClose={() => setPendingRestorePayload(null)}
+        title="Konfirmasi Pulihkan Backup Database"
+        maxWidthClass="max-w-sm"
+      >
+        {pendingRestorePayload && (
+          <div className="space-y-3 text-xs">
+            <p className="text-[var(--text-secondary)]">
+              File <span className="font-bold text-[var(--text-primary)]">{pendingRestorePayload.fileName}</span> berisi{' '}
+              <span className="font-mono-num font-bold">{pendingRestorePayload.ordersCount} order</span> dan{' '}
+              <span className="font-mono-num font-bold">{pendingRestorePayload.shoesCount} sepatu</span>. Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingRestorePayload(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={restoringDb}
+                onClick={async () => {
+                  setRestoringDb(true);
+                  const res = await restoreDatabaseBackup(pendingRestorePayload.raw);
+                  setRestoringDb(false);
+                  if (res.ok) {
+                    setPendingRestorePayload(null);
+                    void handleRefreshDbInfo();
+                  }
+                }}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {restoringDb ? 'Memulihkan...' : 'Pulihkan Sekarang'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Google Drive Backup Picker Modal */}
+      <ModalDialog
+        open={driveBackupModalOpen}
+        onClose={() => setDriveBackupModalOpen(false)}
+        title="Pulihkan Backup dari Google Drive"
+        subtitle="Pilih file backup ReShoes yang tersimpan di akun Google Drive Anda."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-3 text-xs">
+          {loadingDriveBackups ? (
+            <div className="py-6 text-center text-[var(--text-muted)]">Memuat daftar backup Google Drive...</div>
+          ) : driveBackups.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-[var(--text-muted)]">
+              Belum ada file backup ReShoes di Google Drive. Gunakan tombol "Simpan ke Drive" untuk mencadangkan data terlebih dahulu.
+            </div>
+          ) : (
+            <div className="max-h-64 divide-y divide-[var(--divider-subtle)] overflow-y-auto rounded-xl border border-[var(--border-default)]">
+              {driveBackups.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void handlePickDriveBackup(item)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-[var(--surface-secondary)]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-bold text-[var(--text-primary)]">{item.name}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {formatDateTime(Date.parse(item.modifiedTime) || 0)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-inverted)]">
+                    Pilih
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={() => setDriveBackupModalOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Supabase Cloud Backup Picker Modal */}
+      <ModalDialog
+        open={supabaseModalOpen}
+        onClose={() => {
+          setSupabaseModalOpen(false);
+          setPendingSupabaseRestore(null);
+        }}
+        title="Pulihkan Backup dari Supabase"
+        subtitle="Pilih snapshot backup ReShoes yang tersimpan di database Supabase Anda."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-3 text-xs">
+          {pendingSupabaseRestore ? (
+            <div className="space-y-3">
+              <p className="text-[var(--text-secondary)]">
+                Pulihkan backup <span className="font-bold text-[var(--text-primary)]">{pendingSupabaseRestore.backupLabel}</span>{' '}
+                ({formatDateTime(Date.parse(pendingSupabaseRestore.createdAt) || 0)}) berisi{' '}
+                <span className="font-mono-num font-bold">{pendingSupabaseRestore.ordersCount} order</span> dan{' '}
+                <span className="font-mono-num font-bold">{pendingSupabaseRestore.shoesCount} sepatu</span>? Server akan membuat checkpoint lokal otomatis sebelum pemulihan.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingSupabaseRestore(null)}
+                  className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+                >
+                  Kembali
+                </button>
+                <button
+                  type="button"
+                  disabled={restoringSupabase}
+                  onClick={async () => {
+                    setRestoringSupabase(true);
+                    const res = await restoreFromSupabaseBackup(pendingSupabaseRestore.id);
+                    setRestoringSupabase(false);
+                    if (res.ok) {
+                      setPendingSupabaseRestore(null);
+                      setSupabaseModalOpen(false);
+                      void handleRefreshDbInfo();
+                    }
+                  }}
+                  className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+                >
+                  {restoringSupabase ? 'Memulihkan...' : 'Pulihkan Sekarang'}
+                </button>
+              </div>
+            </div>
+          ) : loadingSupabase ? (
+            <div className="py-6 text-center text-[var(--text-muted)]">Memuat daftar backup dari Supabase...</div>
+          ) : !supabaseStatus?.backups.length ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-[var(--text-muted)]">
+              Belum ada backup tersimpan di Supabase. Klik "Backup ke Supabase" untuk membuat snapshot pertama.
+            </div>
+          ) : (
+            <div className="max-h-64 divide-y divide-[var(--divider-subtle)] overflow-y-auto rounded-xl border border-[var(--border-default)]">
+              {supabaseStatus.backups.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setPendingSupabaseRestore(item)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-[var(--surface-secondary)]"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+                      <span className="uppercase">{item.backupLabel}</span>
+                      <span className="font-mono-num text-[11px] font-semibold text-[var(--brand-gold)]">
+                        · {item.ordersCount} order / {item.shoesCount} sepatu
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {formatDateTime(Date.parse(item.createdAt) || 0)} · {item.createdBy}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-inverted)]">
+                    Pilih
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          {!pendingSupabaseRestore && (
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setSupabaseModalOpen(false)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+        </div>
+      </ModalDialog>
+
+      {/* Supabase Setup Guide & SQL Modal */}
+      <ModalDialog
+        open={supabaseSqlModalOpen}
+        onClose={() => setSupabaseSqlModalOpen(false)}
+        title="Setup Backup Supabase"
+        subtitle="Simpan kredensial di panel Secrets server dan jalankan SQL tabel backup satu kali di Supabase."
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-3 text-xs">
+          <ol className="list-decimal space-y-1 pl-4 text-[var(--text-secondary)]">
+            <li>
+              Buka SQL Editor di proyek Supabase Anda, lalu jalankan SQL di bawah untuk membuat tabel{' '}
+              <code>reshoes_cloud_backups</code>.
+            </li>
+            <li>
+              Tambahkan <code>SUPABASE_URL</code> dan <code>SUPABASE_SERVICE_ROLE_KEY</code> pada Environment / Secrets server.
+            </li>
+            <li>
+              Setelah aktif, aplikasi otomatis mencadangkan order sebelum update dan memulihkannya saat server fresh boot.
+            </li>
+          </ol>
+          {supabaseStatus?.setupSql && (
+            <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 font-mono text-[11px] leading-relaxed">
+              {supabaseStatus.setupSql}
+            </pre>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            {supabaseStatus?.setupSql && (
+              <button
+                type="button"
+                onClick={() => void handleCopySupabaseSql()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 font-bold text-[var(--text-inverted)]"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Salin SQL
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSupabaseSqlModalOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Demo Overwrite Confirmation Modal */}
+      <ModalDialog
+        open={demoConfirmMode !== null}
+        onClose={() => setDemoConfirmMode(null)}
+        title={demoConfirmMode === 'month' ? 'Muat Simulasi 1 Bulan (30 Hari)?' : 'Muat Demo Cepat (3 Order)?'}
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun &amp; PIN tetap aman.
+          </p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setDemoConfirmMode(null)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={simulatingMonth}
+              onClick={() => {
+                const mode = demoConfirmMode;
+                setDemoConfirmMode(null);
+                if (mode === 'month') {
+                  setSimulatingMonth(true);
+                  void loadFullMonthSimulationData(true).finally(() => setSimulatingMonth(false));
+                } else {
+                  void loadDemoWorkshopData(true);
+                }
+              }}
+              className="rounded-xl bg-[#E5B339] px-4 py-2 font-extrabold text-[#101C28] disabled:opacity-60"
+            >
+              {demoConfirmMode === 'month' ? 'Backup & Muat 30 Hari' : 'Backup & Muat Demo'}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
       {/* Clear Confirmation Modal */}
       <ModalDialog
         open={clearConfirmOpen}
@@ -745,7 +1628,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       >
         <div className="space-y-3 text-xs">
           <p className="text-[var(--text-secondary)]">
-            Semua order, sepatu, tahap kerja, QC, upah, payroll, OPEX, log WhatsApp, dan snapshot periode akan dikosongkan. Master layanan, katalog, stok, dan akun tim tetap dipertahankan.
+            Semua order, sepatu, tahap kerja, QC, upah, payroll, OPEX, log WhatsApp, dan snapshot periode akan dikosongkan. Master layanan, katalog, stok, dan akun tim tetap dipertahankan (backup pengaman dibuat otomatis sebelum reset).
           </p>
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -758,7 +1641,7 @@ export const AuditAndProfileScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                clearAllOperationalData();
+                void clearAllOperationalData();
                 setClearConfirmOpen(false);
               }}
               className="rounded-xl bg-[var(--error)] px-4 py-2 font-bold text-white"

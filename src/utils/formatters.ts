@@ -84,6 +84,21 @@ export function formatDateTime(millis: number): string {
   return `${day} ${mon} ${d.getFullYear()}, ${hh}:${mm}`;
 }
 
+export function formatCompactNotificationTime(millis: number, nowMillis = Date.now()): string {
+  if (!millis) return '-';
+  const diffMin = Math.floor((nowMillis - millis) / 60_000);
+  if (diffMin < 1) return 'Baru saja';
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}j`;
+  const d = new Date(millis);
+  const day = String(d.getDate()).padStart(2, '0');
+  const mon = SHORT_MONTHS_ID[d.getMonth()] ?? 'Jan';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${day} ${mon} ${hh}:${mm}`;
+}
+
 export function formatDateInput(millis: number): string {
   const d = new Date(millis);
   const y = d.getFullYear();

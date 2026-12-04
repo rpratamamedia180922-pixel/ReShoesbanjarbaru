@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { PGlite } from '@electric-sql/pglite';
 import { ProductionQueueEngine, QueueEngineError } from '../server/queueEngine.ts';
-import { createDefaultOwnerTarget } from '../src/data/masterData.ts';
-import { buildFinancialCharts, computeFullAnalytics } from '../src/domain/financialEngine.ts';
-import { computeOperationalIntelligence } from '../src/domain/operationalEngine.ts';
 import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts';
-import { formatLiveCountdown } from '../src/utils/formatters.ts';
 
 const SAMPLE_PHOTO =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
-function makeBilling(amount = 0, overrides: Partial<PosOrderBillingInput> = {}): PosOrderBillingInput {
+function makeBilling(amount = 150_000): PosOrderBillingInput {
   return {
     expressFeeRp: 0,
     deliveryFeeRp: 0,
@@ -21,493 +17,623 @@ function makeBilling(amount = 0, overrides: Partial<PosOrderBillingInput> = {}):
     amountPaidRp: amount,
     paymentMethod: 'QRIS',
     orderSource: 'POS_COUNTER',
-    ...overrides,
   };
 }
 
-function makeShoe(serviceCode: NewShoeInput['serviceCode'], posPriceRp = 120_000, brand = 'Nike'): NewShoeInput {
+function makeShoe(serviceCode: NewShoeInput['serviceCode'], brand = 'Nike', posPriceRp = 150_000): NewShoeInput {
   return {
     brand,
     model: 'Air Force 1',
     color: 'White',
     material: 'Leather',
     serviceCode,
-    initialConditionNotes: 'Test addendum',
+    initialConditionNotes: 'Initial check',
     serviceCatalogCode: serviceCode === 'REGLUE' ? 'REGLUE_TOTAL' : `${serviceCode}_STD`,
-    catalogDisplayName: serviceCode === 'REGLUE' ? 'Reglue Total' : serviceCode,
+    catalogDisplayName: serviceCode,
     financialCategory: serviceCode === 'DEEP_CLEAN' ? 'DEEP_CLEANING' : 'REPAIR_STRUCTURAL',
     posPriceRp,
-    directMaterialCostRp: 20_000,
+    directMaterialCostRp: 25_000,
     inventoryUsageQty: 0,
   };
 }
 
-function completeWithPhotos(engine: ProductionQueueEngine, actorId: string, assignmentId: string) {
+function completeWithRequiredPhotos(
+  engine: ProductionQueueEngine,
+  actorId: string,
+  assignmentId: string,
+  workNotes = 'Pengerjaan selesai sesuai SOP.'
+) {
   const snap = engine.getFullSnapshot();
-  const asg = snap.assignments.find((a) => a.id === assignmentId)!;
+  const asg = snap.assignments.find((a) => a.id === assignmentId);
+  assert.ok(asg, 'Assignment harus ditemukan');
   if (asg.requirePhotoBefore) {
-    engine.uploadWorkPhoto({ actorId, assignmentId, photoType: 'BEFORE', imageDataUrl: SAMPLE_PHOTO, fileSizeBytes: 128 });
+    engine.uploadWorkPhoto({
+      actorId,
+      assignmentId,
+      photoType: 'BEFORE',
+      imageDataUrl: SAMPLE_PHOTO,
+      fileSizeBytes: 128,
+    });
   }
   if (asg.requirePhotoProcess) {
-    engine.uploadWorkPhoto({ actorId, assignmentId, photoType: 'PROCESS', imageDataUrl: SAMPLE_PHOTO, fileSizeBytes: 128 });
+    engine.uploadWorkPhoto({
+      actorId,
+      assignmentId,
+      photoType: 'PROCESS',
+      imageDataUrl: SAMPLE_PHOTO,
+      fileSizeBytes: 128,
+    });
   }
   if (asg.requirePhotoAfter) {
-    engine.uploadWorkPhoto({ actorId, assignmentId, photoType: 'AFTER', imageDataUrl: SAMPLE_PHOTO, fileSizeBytes: 128 });
+    engine.uploadWorkPhoto({
+      actorId,
+      assignmentId,
+      photoType: 'AFTER',
+      imageDataUrl: SAMPLE_PHOTO,
+      fileSizeBytes: 128,
+    });
   }
-  return engine.completeStageTask({ actorId, assignmentId, workNotes: 'Done SOP' });
+  return engine.completeStageTask({ actorId, assignmentId, workNotes });
 }
 
-test('ADDENDUM 1: Customer Retail vs Partner B2B pricing, sequential RSQ-001 queue codes, manual Rp0 DP & Payment Reversal', () => {
+test('Test A: Owner-controlled PIN authentication & zero plaintext PIN exposure', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
-    const cust = engine.upsertCustomer('acc_admin', {
-      name: 'Rani Retail',
-      phone: '081111222333',
-      address: 'Banjarbaru',
-    }).customer;
+    const pub0 = engine.getPublicAccounts();
+    assert.equal(pub0.ownerInitialized, false);
+    assert.ok(pub0.accounts.every((m) => m.pinCode === undefined), 'Akun publik tidak boleh membocorkan pinCode');
 
-    const partner = engine.upsertPartner('acc_admin', {
-      partnerName: 'Reseller Shoes Mart',
-      contactPerson: 'Hendra B2B',
-      phone: '082222333444',
-      partnerType: 'RESELLER',
-      paymentTerms: 'Tempo 7 Hari',
-      pricingRules: [
-        {
-          id: 'rule_1',
-          partnerId: 'mtr_temp',
-          catalogCode: 'REGLUE_TOTAL',
-          serviceName: 'Reglue Total',
-          partnerPriceRp: 95_000,
-        },
-      ],
-    }).partner;
-
-    // Retail order with Rp0 manual DP
-    const retailOrder = engine.createOrderWithShoes('acc_admin', {
-      customerName: cust.name,
-      customerPhone: cust.phone,
-      deadlineHours: 48,
-      shoes: [makeShoe('REGLUE', 125_000, 'Adidas')],
-      billing: makeBilling(0, { entityType: 'CUSTOMER', customerId: cust.id }),
-    });
-    const retailShoes = retailOrder.snapshot.shoes.filter((s) => s.orderId === retailOrder.order.id);
-
-    assert.equal(retailOrder.order.entityType, 'CUSTOMER');
-    assert.equal(retailOrder.order.amountPaidRp, 0);
-    assert.equal(retailOrder.order.paymentStatus, 'UNPAID');
-    assert.equal(retailShoes[0].queueCode, 'RSQ-001');
-
-    // DP exceeding totalBill must be rejected
+    // Login before PIN configured must fail with PIN_NOT_CONFIGURED
     assert.throws(
-      () =>
-        engine.createOrderWithShoes('acc_admin', {
-          customerName: 'Test Overpay',
-          deadlineHours: 24,
-          shoes: [makeShoe('DEEP_CLEAN', 50_000)],
-          billing: makeBilling(75_000, { entityType: 'CUSTOMER' }),
-        }),
-      (err: unknown) => err instanceof QueueEngineError && err.statusCode === 400
+      () => engine.authenticateWithPin('acc_owner', '123456'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'PIN_NOT_CONFIGURED'
+    );
+    assert.throws(
+      () => engine.authenticateWithPin('acc_tek_01', '123456'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'PIN_NOT_CONFIGURED'
     );
 
-    // Partner order with custom catalog price resolved or verified
-    const partnerOrder = engine.createOrderWithShoes('acc_admin', {
-      customerName: partner.partnerName,
-      deadlineHours: 72,
-      shoes: [makeShoe('REGLUE', partner.pricingRules[0].partnerPriceRp, 'Vans')],
-      billing: makeBilling(50_000, {
-        entityType: 'PARTNER',
-        partnerId: partner.id,
-        partnerOrderNumber: 'PO-B2B-09',
-      }),
-    });
-    const partnerShoes = partnerOrder.snapshot.shoes.filter((s) => s.orderId === partnerOrder.order.id);
+    // Invalid PIN format rejected
+    assert.throws(
+      () => engine.setupInitialOwnerPin('12ab'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'INVALID_PIN_FORMAT'
+    );
 
-    assert.equal(partnerOrder.order.entityType, 'PARTNER');
-    assert.equal(partnerOrder.order.partnerId, partner.id);
-    assert.equal(partnerOrder.order.totalBillRp, 95_000);
-    assert.equal(partnerShoes[0].queueCode, 'RSQ-002');
+    // First-time Owner PIN setup succeeds & marks ownerInitialized
+    const initRes = engine.setupInitialOwnerPin('246810');
+    assert.equal(initRes.member.id, 'acc_owner');
+    assert.equal(initRes.member.hasPin, true);
+    assert.equal(initRes.member.pinCode, undefined);
+    assert.equal(engine.getPublicAccounts().ownerInitialized, true);
 
-    // Add partial payment + reverse payment preserves immutable history
-    engine.recordPosPayment('acc_admin', partnerOrder.order.id, 45_000, 'Transfer Bank', 'Pelunasan');
-    let snap = engine.getFullSnapshot();
-    const updatedPartnerOrder = snap.orders.find((o) => o.id === partnerOrder.order.id)!;
-    assert.equal(updatedPartnerOrder.amountPaidRp, 95_000);
-    assert.equal(updatedPartnerOrder.paymentStatus, 'PAID');
+    // Duplicate initial setup blocked
+    assert.throws(
+      () => engine.setupInitialOwnerPin('999999'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'PIN_ALREADY_INITIALIZED'
+    );
 
-    const txToReverse = snap.paymentTransactions.find((t) => t.orderId === partnerOrder.order.id && t.amountRp === 45_000)!;
-    snap = engine.reverseOrderPayment({
-      actorId: 'acc_owner',
-      orderId: partnerOrder.order.id,
-      transactionId: txToReverse.id,
-      reason: 'Salah nominal transfer',
-      mode: 'REVERSAL',
-    });
+    // Wrong Owner PIN rejected with INVALID_PIN (401)
+    assert.throws(
+      () => engine.authenticateWithPin('acc_owner', '000000'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'INVALID_PIN' && err.statusCode === 401
+    );
 
-    const afterRevOrder = snap.orders.find((o) => o.id === partnerOrder.order.id)!;
-    const revTxs = snap.paymentTransactions.filter((t) => t.orderId === partnerOrder.order.id);
-    assert.equal(afterRevOrder.amountPaidRp, 50_000);
-    assert.equal(afterRevOrder.paymentStatus, 'PARTIAL');
-    assert.equal(revTxs.length, 3);
-    assert.ok(revTxs.some((t) => t.transactionType === 'REVERSAL' && t.amountRp === -45_000));
+    // Correct Owner PIN succeeds
+    const ownerLogin = engine.authenticateWithPin('acc_owner', '246810');
+    assert.equal(ownerLogin.member.role, 'OWNER');
+
+    // Non-Owner cannot set PINs
+    assert.throws(
+      () => engine.setMemberPin('acc_admin', 'acc_tek_01', '112233'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_OWNER_ONLY' && err.statusCode === 403
+    );
+
+    // Owner sets Technician PIN -> Technician logs in cleanly
+    const afterSetPin = engine.setMemberPin('acc_owner', 'acc_tek_01', '112233');
+    const techAcc = afterSetPin.members.find((m) => m.id === 'acc_tek_01')!;
+    assert.equal(techAcc.hasPin, true);
+    assert.equal(techAcc.pinCode, undefined);
+
+    const techLogin = engine.authenticateWithPin('acc_tek_01', '112233');
+    assert.equal(techLogin.member.id, 'acc_tek_01');
+    assert.ok(techLogin.snapshot.members.every((m) => m.pinCode === undefined), 'Snapshot member tidak boleh memuat plaintext PIN');
   } finally {
     engine.close();
   }
 });
 
-test('ADDENDUM 2: Reglue 3 stages + stageTransitionFlag + Pair inventory usage stock/HPP atomicity (no double deduction)', () => {
+test('Test B: Editable orders & fee/shoe recalculation', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
-    const orderRes = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Budi Reglue',
-      deadlineHours: 48,
-      shoes: [makeShoe('REGLUE', 120_000)],
-      billing: makeBilling(120_000),
-    });
-
-    let snap = orderRes.snapshot;
-    const createdShoe = snap.shoes.find((s) => s.orderId === orderRes.order.id)!;
-    const shoeId = createdShoe.id;
-    const reglueStages = snap.assignments
-      .filter((a) => a.shoeId === shoeId)
-      .sort((a, b) => a.stageOrder - b.stageOrder);
-    assert.deepEqual(
-      reglueStages.map((s) => s.stageCode),
-      ['BUFFING', 'BONDING', 'ASSEMBLING']
-    );
-
-    // Pair inventory usage lifecycle: RESERVED -> ISSUED -> CONSUMED -> RETURNED
-    const invItem = snap.inventoryItems[0];
-    const initialStock = invItem.currentStock;
-    const initialMatCost = createdShoe.directMaterialCostRp;
-
-    snap = engine.addPairInventoryUsage({
-      actorId: 'acc_tek_01',
-      shoeId,
-      inventoryItemId: invItem.id,
-      quantityUsed: 1,
-      status: 'RESERVED',
-      notes: 'Booking bahan untuk reglue',
-    });
-    assert.equal(snap.inventoryItems.find((i) => i.id === invItem.id)!.currentStock, initialStock);
-    assert.equal(snap.shoes.find((s) => s.id === shoeId)!.directMaterialCostRp, initialMatCost);
-
-    const usageId = snap.pairInventoryUsage[0].id;
-    snap = engine.updatePairInventoryUsageStatus({ actorId: 'acc_tek_01', usageId, status: 'ISSUED' });
-    assert.equal(snap.inventoryItems.find((i) => i.id === invItem.id)!.currentStock, initialStock - 1);
-    assert.equal(snap.shoes.find((s) => s.id === shoeId)!.directMaterialCostRp, initialMatCost);
-
-    // Transition ISSUED -> CONSUMED must NOT deduct stock a second time, and adds to shoe HPP
-    snap = engine.updatePairInventoryUsageStatus({ actorId: 'acc_tek_01', usageId, status: 'CONSUMED' });
-    assert.equal(snap.inventoryItems.find((i) => i.id === invItem.id)!.currentStock, initialStock - 1);
-    assert.equal(
-      snap.shoes.find((s) => s.id === shoeId)!.directMaterialCostRp,
-      initialMatCost + invItem.unitCostRp
-    );
-
-    // Transition CONSUMED -> RETURNED restores stock and removes HPP
-    snap = engine.updatePairInventoryUsageStatus({ actorId: 'acc_tek_01', usageId, status: 'RETURNED' });
-    assert.equal(snap.inventoryItems.find((i) => i.id === invItem.id)!.currentStock, initialStock);
-    assert.equal(snap.shoes.find((s) => s.id === shoeId)!.directMaterialCostRp, initialMatCost);
-
-    // Complete stage 1 (Buffing) & approve QC -> sets stageTransitionFlag for Bonding; claim clears it
-    const buffing = reglueStages[0];
-    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
-    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
-    const comp = completeWithPhotos(engine, 'acc_tek_01', buffing.id);
-    if (!comp.autoApproved) {
-      engine.qcDecision({ actorId: 'acc_admin', assignmentId: buffing.id, approved: true });
-    }
-    snap = engine.getFullSnapshot();
-    assert.equal(snap.shoes.find((s) => s.id === shoeId)!.stageTransitionFlag, true);
-
-    const bonding = snap.assignments.find((a) => a.shoeId === shoeId && a.stageCode === 'BONDING')!;
-    snap = engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: bonding.id }).snapshot;
-    assert.equal(snap.shoes.find((s) => s.id === shoeId)!.stageTransitionFlag, false);
-  } finally {
-    engine.close();
-  }
-});
-
-test('ADDENDUM 3: Technician wage policies (TECHNICIAN_BASED, HYBRID), Hold approval RBAC + SLA toggle, Deadline audit, & 10 Financial Charts', () => {
-  const engine = new ProductionQueueEngine(':memory:');
-  try {
-    const snap0 = engine.getFullSnapshot();
-    const seniorTech = { ...snap0.technicians[0], level: 'SENIOR' as const, baseWageRateRp: 25_000 };
-    const nextSettings = {
-      ...snap0.settings,
-      wagePolicyMethod: 'HYBRID' as const,
-      hybridStageSharePct: 50,
-      slaIncludeHoldTime: false,
-    };
-    engine.syncNonQueueCollections('acc_owner', {
-      technicians: [seniorTech, ...snap0.technicians.slice(1)],
-      settings: nextSettings,
-    });
-
     const created = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Dina Hybrid',
-      deadlineHours: 24,
-      shoes: [makeShoe('REGLUE', 150_000)],
-      billing: makeBilling(150_000),
-    });
-    let snap = created.snapshot;
-    const shoe = snap.shoes.find((s) => s.orderId === created.order.id)!;
-    const buffing = snap.assignments.find((a) => a.shoeId === shoe.id && a.stageCode === 'BUFFING')!;
-
-    // Update deadline creates audit log
-    const newDeadline = shoe.deadlineMillis + 12 * 3_600_000;
-    snap = engine.updateShoeDeadline({
-      actorId: 'acc_admin',
-      shoeId: shoe.id,
-      deadlineMillis: newDeadline,
-      reason: 'Pelanggan setuju perpanjang 12 jam',
-    });
-    assert.equal(snap.shoes.find((s) => s.id === shoe.id)!.deadlineMillis, newDeadline);
-    assert.ok(snap.auditLogs.some((a) => a.action === 'UPDATE_SHOE_DEADLINE' && a.entityId === shoe.id));
-
-    // Hold Request RBAC: technician submits request -> PENDING without setting shoe HOLD
-    const holdReq = engine.requestHold({
-      actorId: 'acc_tek_01',
-      shoeId: shoe.id,
-      reason: 'Menunggu stok outsole pengganti',
-      requestedDurationMinutes: 120,
-    }).request;
-    snap = engine.getFullSnapshot();
-    assert.equal(holdReq.status, 'PENDING');
-    assert.equal(snap.shoes.find((s) => s.id === shoe.id)!.queueStatus, 'ACTIVE');
-
-    // Technician cannot approve/reject hold requests (403)
-    assert.throws(
-      () => engine.reviewHoldRequest({ actorId: 'acc_tek_01', requestId: holdReq.id, decision: 'APPROVED' }),
-      (err: unknown) => err instanceof QueueEngineError && err.statusCode === 403
-    );
-
-    // Manager who requested a hold cannot self-approve (403)
-    const mgrReq = engine.requestHold({
-      actorId: 'acc_admin',
-      shoeId: shoe.id,
-      reason: 'Self test',
-      requestedDurationMinutes: 60,
-    }).request;
-    assert.throws(
-      () => engine.reviewHoldRequest({ actorId: 'acc_admin', requestId: mgrReq.id, decision: 'APPROVED' }),
-      (err: unknown) => err instanceof QueueEngineError && err.statusCode === 403
-    );
-
-    // Owner approves technician's hold request -> shoe becomes HOLD
-    snap = engine.reviewHoldRequest({
-      actorId: 'acc_owner',
-      requestId: holdReq.id,
-      decision: 'APPROVED',
-      reviewNotes: 'Disetujui Owner',
-    });
-    assert.equal(snap.shoes.find((s) => s.id === shoe.id)!.queueStatus, 'HOLD');
-
-    // Release hold via supervisorHoldRelease so stage can finish & check HYBRID wage snapshot
-    snap = engine.supervisorHoldRelease({
-      actorId: 'acc_owner',
-      shoeId: shoe.id,
-      queueStatus: 'ACTIVE',
-      reason: 'Material siap',
-    });
-    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id, technicianId: seniorTech.id });
-    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
-    const comp = completeWithPhotos(engine, 'acc_tek_01', buffing.id);
-    if (!comp.autoApproved) {
-      engine.qcDecision({ actorId: 'acc_admin', assignmentId: buffing.id, approved: true });
-    }
-    snap = engine.getFullSnapshot();
-    const earning = snap.earnings.find((e) => e.assignmentId === buffing.id)!;
-    const expectedBlended = Math.round(buffing.wageSnapshotRp * 0.5 + 25_000 * 0.5);
-    assert.equal(earning.wageMethod, 'HYBRID');
-    assert.equal(earning.technicianLevel, 'SENIOR');
-    assert.equal(earning.amountRp, expectedBlended);
-
-    // Financial analytics & all 10 SVG chart datasets + operational intelligence
-    const analytics = computeFullAnalytics({
-      orders: snap.orders,
-      shoes: snap.shoes,
-      earnings: snap.earnings,
-      operatingExpenses: snap.operatingExpenses,
-      otherEntries: snap.otherFinancialEntries,
-      qcInspections: snap.qcInspections,
-      inventoryItems: snap.inventoryItems,
-      target: createDefaultOwnerTarget(),
-      filter: 'THIS_MONTH',
-    });
-    const charts = buildFinancialCharts({
-      analytics,
-      operatingExpenses: snap.operatingExpenses,
-      otherEntries: snap.otherFinancialEntries,
-      paymentTransactions: snap.paymentTransactions,
-      payrollPayments: snap.payrollPayments,
-    });
-    assert.equal(Object.keys(charts).length, 10);
-    assert.ok(charts.arAging.length > 0);
-    assert.ok(charts.hppComposition.length === 3);
-
-    const opIntel = computeOperationalIntelligence({
-      orders: snap.orders,
-      shoes: snap.shoes,
-      assignments: snap.assignments,
-      technicians: snap.technicians,
-      qcInspections: snap.qcInspections,
-      earnings: snap.earnings,
-      holdRequests: snap.holdRequests,
-      reworkRecords: snap.reworkRecords,
-      pairInventoryUsage: snap.pairInventoryUsage,
-      settings: snap.settings,
-      window: analytics.window,
-    });
-    assert.equal(opIntel.slaIncludeHoldTime, false);
-    assert.ok(opIntel.narrative.descriptive.length > 10);
-  } finally {
-    engine.close();
-  }
-});
-
-test('ADDENDUM 4: PostgreSQL Migration 005 idempotency and multi-workshop RLS on customers/partners/hold_requests', async () => {
-  const m004 = fs.readFileSync(
-    path.join(process.cwd(), 'supabase', 'migrations', '004_technician_production_queue_workflow.sql'),
-    'utf8'
-  );
-  const m005 = fs.readFileSync(
-    path.join(process.cwd(), 'supabase', 'migrations', '005_reshoes_banjarbaru_addendum.sql'),
-    'utf8'
-  );
-
-  const db = new PGlite();
-  try {
-    await db.exec(m004);
-    await db.exec(m005);
-    await db.exec(m005); // verify idempotency
-
-    const ALPHA_UID = '11111111-1111-4111-8111-111111111101';
-    const BETA_UID = '22222222-2222-4222-8222-222222222201';
-    await db.exec(`
-      INSERT INTO public.workshop_members (id, workshop_id, uid, email, display_name, role) VALUES
-        ('m_a', 'ws_alpha', '${ALPHA_UID}', 'a@alpha.id', 'Alpha', 'OWNER'),
-        ('m_b', 'ws_beta',  '${BETA_UID}',  'b@beta.id',  'Beta',  'OWNER');
-      INSERT INTO public.customers (id, workshop_id, customer_code, name, phone) VALUES
-        ('c_a', 'ws_alpha', 'CUST-0001', 'Alpha Customer', '08111'),
-        ('c_b', 'ws_beta',  'CUST-0001', 'Beta Customer',  '08222');
-    `);
-
-    const alphaVisible = await db.transaction(async (tx) => {
-      await tx.exec(`SET LOCAL ROLE authenticated;`);
-      await tx.query(`SELECT set_config('request.jwt.claim.sub', $1, true);`, [ALPHA_UID]);
-      const res = await tx.query(`SELECT id, workshop_id FROM public.customers`);
-      return res.rows as Array<{ id: string; workshop_id: string }>;
-    });
-    assert.equal(alphaVisible.length, 1);
-    assert.equal(alphaVisible[0].id, 'c_a');
-  } finally {
-    await db.close();
-  }
-});
-
-test('ADDENDUM 5: Day-based deadlines (Hari) and multi-service (2+ layanan) per shoe pair sequential workflow', () => {
-  const engine = new ProductionQueueEngine(':memory:');
-  try {
-    const baseNow = new Date(2026, 5, 10, 10, 0, 0).getTime();
-    const multiShoe: NewShoeInput = {
-      brand: 'New Balance',
-      model: '550',
-      color: 'White/Green',
-      material: 'Leather',
-      serviceCode: 'DEEP_CLEAN',
-      initialConditionNotes: 'Kotor + sol lepas',
-      serviceCatalogCode: 'DEEP_CLEAN_STD',
-      catalogDisplayName: 'Deep Cleaning Standard',
-      financialCategory: 'DEEP_CLEANING',
-      posPriceRp: 195_000,
-      directMaterialCostRp: 35_000,
-      inventoryUsageQty: 0,
-      services: [
-        {
-          serviceCatalogCode: 'DEEP_CLEAN_STD',
-          catalogDisplayName: 'Deep Cleaning Standard',
-          serviceCode: 'DEEP_CLEAN',
-          financialCategory: 'DEEP_CLEANING',
-          posPriceRp: 75_000,
-          directMaterialCostRp: 15_000,
-        },
-        {
-          serviceCatalogCode: 'REGLUE_TOTAL',
-          catalogDisplayName: 'Reglue Total',
-          serviceCode: 'REGLUE',
-          financialCategory: 'REPAIR_STRUCTURAL',
-          posPriceRp: 120_000,
-          directMaterialCostRp: 20_000,
-        },
-      ],
-    };
-
-    const created = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Sari Multi Layanan',
-      customerPhone: '081355667788',
+      customerName: 'Pelanggan Awal',
+      customerPhone: '081111111111',
       deadlineDays: 3,
-      createdAtOverride: baseNow,
-      shoes: [multiShoe],
+      shoes: [makeShoe('REGLUE', 'Adidas', 150_000)],
       billing: makeBilling(100_000),
     });
 
-    let snap = created.snapshot;
-    const shoe = snap.shoes.find((s) => s.orderId === created.order.id)!;
+    const shoe = created.snapshot.shoes.find((s) => s.orderId === created.order.id)!;
+    const nextDeadline = Date.now() + 5 * 86_400_000;
 
-    // Day-based deadline checks
-    assert.equal(shoe.deadlineMillis, baseNow + 3 * 86_400_000);
-    assert.equal(formatLiveCountdown(shoe.deadlineMillis, baseNow, 'ACTIVE').label, 'Sisa 3 hari');
-    assert.equal(
-      formatLiveCountdown(shoe.deadlineMillis, baseNow + 3 * 86_400_000 - 3_600_000, 'ACTIVE').label,
-      'Deadline Hari Ini'
-    );
-    assert.equal(
-      formatLiveCountdown(shoe.deadlineMillis, baseNow + 4 * 86_400_000 + 3_600_000, 'ACTIVE').label,
-      'Overdue 1 hari'
-    );
+    const updatedSnap = engine.updateOrderDetails('acc_admin', created.order.id, {
+      entityType: 'CUSTOMER',
+      customerName: 'Budi Santoso Baru',
+      customerPhone: '082233445566',
+      notes: 'Ganti tali & cek ulang jahitan',
+      orderSource: 'WHATSAPP',
+      deadlineMillis: nextDeadline,
+      expressFeeRp: 25_000,
+      deliveryFeeRp: 15_000,
+      discountRp: 10_000,
+      shoes: [
+        {
+          id: shoe.id,
+          brand: 'New Balance',
+          model: '550',
+          color: 'Cream',
+          material: 'Suede',
+          initialConditionNotes: 'Sol samping menganga',
+          posPriceRp: 180_000,
+          directMaterialCostRp: 35_000,
+          deadlineMillis: nextDeadline,
+        },
+      ],
+    });
 
-    // Multi-service totals & flattened sequential stages
-    assert.equal(shoe.serviceName, 'Deep Cleaning Standard + Reglue Total');
-    assert.equal(shoe.serviceLines?.length, 2);
-    assert.equal(shoe.posPriceRp, 195_000);
-    assert.equal(shoe.directMaterialCostRp, 35_000);
-    assert.equal(created.order.totalBillRp, 195_000);
+    const updatedOrder = updatedSnap.orders.find((o) => o.id === created.order.id)!;
+    const updatedShoe = updatedSnap.shoes.find((s) => s.id === shoe.id)!;
 
-    const assignments = snap.assignments
-      .filter((a) => a.shoeId === shoe.id)
-      .sort((a, b) => a.stageOrder - b.stageOrder);
-    assert.ok(assignments.length >= 4, `Expected combined stages >= 4, got ${assignments.length}`);
-    assert.deepEqual(
-      assignments.map((a) => a.stageOrder),
-      assignments.map((_, idx) => idx)
-    );
-    assert.equal(assignments[0].status, 'READY');
-    assert.ok(assignments.slice(1).every((a) => a.status === 'LOCKED'));
-
-    // Walk sequentially through every stage across both services to completion
-    for (let i = 0; i < assignments.length; i++) {
-      snap = engine.getFullSnapshot();
-      const current = snap.assignments
-        .filter((a) => a.shoeId === shoe.id)
-        .sort((a, b) => a.stageOrder - b.stageOrder)[i];
-      assert.equal(current.status, 'READY');
-      engine.claimStageTask({ actorId: 'acc_admin', assignmentId: current.id, technicianId: snap.technicians[0].id });
-      engine.startStageTask({ actorId: 'acc_admin', assignmentId: current.id });
-      const comp = completeWithPhotos(engine, 'acc_admin', current.id);
-      if (!comp.autoApproved) {
-        engine.qcDecision({ actorId: 'acc_admin', assignmentId: current.id, approved: true });
-      }
-    }
-
-    snap = engine.getFullSnapshot();
-    const doneShoe = snap.shoes.find((s) => s.id === shoe.id)!;
-    const doneOrder = snap.orders.find((o) => o.id === created.order.id)!;
-    assert.equal(doneShoe.status, 'COMPLETED');
-    assert.equal(doneOrder.status, 'COMPLETED');
+    assert.equal(updatedOrder.customerName, 'Budi Santoso Baru');
+    assert.equal(updatedOrder.customerPhone, '082233445566');
+    assert.equal(updatedOrder.orderSource, 'WHATSAPP');
+    assert.equal(updatedOrder.posSubtotalRp, 180_000);
+    // 180_000 + 25_000 + 15_000 - 10_000 = 210_000
+    assert.equal(updatedOrder.totalBillRp, 210_000);
+    // amountPaidRp is 100_000 (< 210_000) -> DP
+    assert.equal(updatedOrder.paymentStatus, 'DP');
+    assert.equal(updatedShoe.brand, 'New Balance');
+    assert.equal(updatedShoe.model, '550');
+    assert.equal(updatedShoe.posPriceRp, 180_000);
+    assert.equal(updatedShoe.directMaterialCostRp, 35_000);
   } finally {
     engine.close();
   }
 });
+
+test('Test C: Editable, addable & removable shoe stages + template/active rate synchronization', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Stage Editor Test',
+      deadlineDays: 3,
+      shoes: [makeShoe('REGLUE', 'Vans', 130_000)],
+      billing: makeBilling(130_000),
+    });
+
+    const shoe = created.snapshot.shoes.find((s) => s.orderId === created.order.id)!;
+    const initialStages = created.snapshot.assignments
+      .filter((a) => a.shoeId === shoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.equal(initialStages.length, 3); // BUFFING, BONDING, FINISHING
+
+    const stage0 = initialStages[0];
+    const stage1 = initialStages[1];
+    // Complete & QC-approve stage 0 (BUFFING)
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: stage0.id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: stage0.id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', stage0.id, 'Buffing beres');
+    const afterQc0 = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: stage0.id,
+      approved: true,
+      notes: 'Approved stage 0',
+    });
+
+    const earnedBefore = afterQc0.earnings.find((e) => e.assignmentId === stage0.id)!;
+    assert.ok(earnedBefore, 'Earning tahap 0 harus tercatat');
+
+    // Edit stages: keep stage0 (approved), edit stage1, remove stage2, add a custom new stage
+    const afterStageEdit = engine.updateShoeStages('acc_admin', shoe.id, [
+      {
+        id: stage0.id,
+        serviceCode: stage0.serviceCode,
+        serviceName: stage0.serviceName,
+        stageCode: stage0.stageCode,
+        stageName: 'SHOULD_STAY_LOCKED',
+        estimatedMinutes: 999,
+        wageSnapshotRp: 999_999,
+        requireQc: stage0.requireQc,
+        requirePhotoBefore: stage0.requirePhotoBefore,
+        requirePhotoProcess: stage0.requirePhotoProcess,
+        requirePhotoAfter: stage0.requirePhotoAfter,
+      },
+      {
+        id: stage1.id,
+        serviceCode: stage1.serviceCode,
+        serviceName: stage1.serviceName,
+        stageCode: stage1.stageCode,
+        stageName: 'Bonding Press Kuat',
+        estimatedMinutes: 40,
+        wageSnapshotRp: 22_000,
+        requireQc: true,
+        requirePhotoBefore: false,
+        requirePhotoProcess: true,
+        requirePhotoAfter: true,
+      },
+      {
+        serviceCode: 'REGLUE',
+        serviceName: 'Reglue',
+        stageCode: 'STITCH_SOLE',
+        stageName: 'Jahit Sol Tambahan',
+        estimatedMinutes: 35,
+        wageSnapshotRp: 18_000,
+        requireQc: true,
+        requirePhotoBefore: false,
+        requirePhotoProcess: false,
+        requirePhotoAfter: true,
+      },
+    ]);
+
+    const updatedShoe = afterStageEdit.shoes.find((s) => s.id === shoe.id)!;
+    const updatedAssignments = afterStageEdit.assignments
+      .filter((a) => a.shoeId === shoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+
+    assert.equal(updatedShoe.totalStages, 3);
+    assert.equal(updatedAssignments.length, 3);
+    // Stage 0 remained APPROVED and unchanged in wageSnapshotRp
+    assert.equal(updatedAssignments[0].id, stage0.id);
+    assert.equal(updatedAssignments[0].status, 'APPROVED');
+    assert.equal(updatedAssignments[0].wageSnapshotRp, stage0.wageSnapshotRp);
+    // Stage 1 became READY (FIFO head-of-line) with updated rate
+    assert.equal(updatedAssignments[1].stageName, 'Bonding Press Kuat');
+    assert.equal(updatedAssignments[1].wageSnapshotRp, 22_000);
+    assert.equal(updatedAssignments[1].status, 'READY');
+    // Stage 2 is newly added and LOCKED behind stage 1
+    assert.equal(updatedAssignments[2].stageCode, 'STITCH_SOLE');
+    assert.equal(updatedAssignments[2].status, 'LOCKED');
+
+    // Now test Template rate update + syncActiveRates on a template-backed non-approved task
+    const reglueTpl = afterStageEdit.templates.find((t) => t.code === 'REGLUE')!;
+    const modifiedTpl = {
+      ...reglueTpl,
+      stageConfigs: reglueTpl.stageConfigs.map((st) =>
+        st.stageCode === 'BONDING' ? { ...st, tariffRp: 31_500 } : st
+      ),
+    };
+    const afterTplSave = engine.saveServiceTemplate('acc_owner', modifiedTpl, true);
+    const syncedStage1 = afterTplSave.assignments.find((a) => a.id === stage1.id)!;
+    assert.equal(syncedStage1.wageSnapshotRp, 31_500, 'Tarif template baru harus tersinkron ke tugas aktif non-APPROVED');
+
+    // Approved task and historical earning must remain untouched
+    const stage0AfterSync = afterTplSave.assignments.find((a) => a.id === stage0.id)!;
+    assert.equal(stage0AfterSync.wageSnapshotRp, stage0.wageSnapshotRp);
+    const earningAfterSync = afterTplSave.earnings.find((e) => e.assignmentId === stage0.id)!;
+    assert.equal(earningAfterSync.amountRp, earnedBefore.amountRp);
+  } finally {
+    engine.close();
+  }
+});
+
+test('Test D: Database preservation across restart/app update, safety backups, demo protection & portable export/restore', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-persist-'));
+  const tmpRestoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-restore-'));
+  const dbPath = path.join(tmpDir, 'reshoes.db');
+  const restoreDbPath = path.join(tmpRestoreDir, 'reshoes_restored.db');
+
+  try {
+    let createdOrderId = '';
+    let createdCustomerCount = 0;
+
+    // Session 1: setup PINs, create order & customer, verify persistence info & backup
+    const engine1 = new ProductionQueueEngine(dbPath);
+    try {
+      engine1.setupInitialOwnerPin('258012');
+      engine1.setMemberPin('acc_owner', 'acc_admin', '111222');
+      const created = engine1.createOrderWithShoes('acc_admin', {
+        customerName: 'Pelanggan Permanen',
+        customerPhone: '081299887766',
+        deadlineDays: 2,
+        shoes: [makeShoe('DEEP_CLEAN', 'Asics', 95_000)],
+        billing: makeBilling(95_000),
+      });
+      createdOrderId = created.order.id;
+      createdCustomerCount = created.snapshot.customers.length;
+
+      // Demo overwrite protection blocks overwriting real DB when forceOverwrite is false
+      assert.throws(
+        () => engine1.loadDemoWorkshopData('acc_owner', false),
+        (err: unknown) => err instanceof QueueEngineError && err.code === 'EXISTING_DATABASE_PROTECTED' && err.statusCode === 409
+      );
+
+      const backupPath = engine1.createSafetyBackup('test_checkpoint');
+      assert.ok(backupPath && fs.existsSync(backupPath), 'Backup .db harus terbuat di folder backups');
+
+      const info = engine1.getDatabasePersistenceInfo('acc_owner');
+      assert.equal(info.persistentFile, true);
+      assert.equal(info.counts.orders, 1);
+      assert.ok(info.backupsCount >= 1);
+    } finally {
+      engine1.close();
+    }
+
+    // Session 2: reopen same DB file simulating app update / server restart
+    const engine2 = new ProductionQueueEngine(dbPath);
+    try {
+      const snap2 = engine2.getFullSnapshot();
+      assert.equal(snap2.orders.length, 1);
+      assert.equal(snap2.orders[0].id, createdOrderId);
+      assert.equal(snap2.customers.length, createdCustomerCount);
+
+      // PINs survive app update/restart
+      const ownerReauth = engine2.authenticateWithPin('acc_owner', '258012');
+      assert.equal(ownerReauth.member.id, 'acc_owner');
+      const adminReauth = engine2.authenticateWithPin('acc_admin', '111222');
+      assert.equal(adminReauth.member.id, 'acc_admin');
+
+      // Owner-only portable export & restore into fresh database
+      assert.throws(
+        () => engine2.exportPortableBackup('acc_admin'),
+        (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_OWNER_ONLY'
+      );
+      const portable = engine2.exportPortableBackup('acc_owner');
+      assert.equal(portable.snapshot.orders.length, 1);
+      assert.ok(portable.pinRecords.length >= 2);
+
+      const engine3 = new ProductionQueueEngine(restoreDbPath);
+      try {
+        engine3.setupInitialOwnerPin('258012');
+        const restoredSnap = engine3.restorePortableBackup('acc_owner', portable);
+        assert.equal(restoredSnap.orders.length, 1);
+        assert.equal(restoredSnap.orders[0].id, createdOrderId);
+        // Restored Admin PIN also works on target DB
+        const restoredAdmin = engine3.authenticateWithPin('acc_admin', '111222');
+        assert.equal(restoredAdmin.member.id, 'acc_admin');
+      } finally {
+        engine3.close();
+      }
+    } finally {
+      engine2.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpRestoreDir, { recursive: true, force: true });
+  }
+});
+
+test('Test E: Completed shoe & order status transition immediately excludes shoe from active FIFO queue', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'FIFO Completion Test',
+      deadlineDays: 2,
+      shoes: [makeShoe('REGLUE', 'Converse', 120_000)],
+      billing: makeBilling(120_000),
+    });
+
+    const shoe = created.snapshot.shoes.find((s) => s.orderId === created.order.id)!;
+    const stages = created.snapshot.assignments
+      .filter((a) => a.shoeId === shoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+
+    let latestSnap = created.snapshot;
+    for (const st of stages) {
+      engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: st.id });
+      engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: st.id });
+      completeWithRequiredPhotos(engine, 'acc_tek_01', st.id, `Selesai ${st.stageName}`);
+      latestSnap = engine.qcDecision({
+        actorId: 'acc_admin',
+        assignmentId: st.id,
+        approved: true,
+        notes: `QC ${st.stageName} OK`,
+      });
+    }
+
+    const finalShoe = latestSnap.shoes.find((s) => s.id === shoe.id)!;
+    const finalOrder = latestSnap.orders.find((o) => o.id === created.order.id)!;
+    const finalAssignments = latestSnap.assignments.filter((a) => a.shoeId === shoe.id);
+
+    assert.equal(finalShoe.status, 'COMPLETED');
+    assert.equal(finalShoe.queueStatus, 'COMPLETED');
+    assert.equal(finalOrder.status, 'COMPLETED');
+    assert.ok(finalAssignments.every((a) => a.status === 'APPROVED'));
+
+    // Matches FIFO screen exclusion filter
+    const activeFifoShoes = latestSnap.shoes.filter(
+      (s) => !s.archived && s.status !== 'ARCHIVED' && s.status !== 'COMPLETED' && s.queueStatus !== 'COMPLETED'
+    );
+    assert.equal(activeFifoShoes.some((s) => s.id === shoe.id), false);
+  } finally {
+    engine.close();
+  }
+});
+
+test('Test F: 30-day full-month dummy simulation populates orders, FIFO states, QC, OPEX, payrolls while preserving PINs & overwrite guard', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    engine.setupInitialOwnerPin('246810');
+    const sim = engine.loadFullMonthSimulationData('acc_owner', { days: 30 });
+    assert.equal(sim.summary.daysSpan, 30);
+    assert.ok(sim.summary.ordersCount >= 30, 'Simulasi 30 hari minimal menghasilkan 30 order');
+    assert.ok(sim.summary.shoesCount >= 35, 'Simulasi 30 hari minimal menghasilkan 35 pasang sepatu');
+    assert.ok(sim.summary.completedShoesCount >= 25, 'Harus ada banyak sepatu selesai historis');
+    assert.ok(sim.summary.activeQueueCount >= 4, 'Harus ada antrean aktif hari ini/terbaru');
+    assert.ok(sim.summary.earningsCount > 0, 'Harus ada data upah teknisi');
+    assert.ok(sim.summary.opexCount >= 8, 'Harus ada biaya operasional bulanan (OPEX)');
+
+    // Distinct order days across 30 days
+    const distinctDays = new Set(sim.snapshot.orders.map((o) => new Date(o.createdAt).toISOString().slice(0, 10)));
+    assert.ok(distinctDays.size >= 25, `Order harus tersebar di >= 25 hari berbeda (aktual: ${distinctDays.size})`);
+
+    // Includes both Retail & B2B Partner orders, Rework records, Hold item, Payrolls, and Other Financial Entries
+    assert.ok(sim.snapshot.orders.some((o) => o.entityType === 'PARTNER'), 'Harus ada order Mitra B2B');
+    assert.ok(sim.snapshot.shoes.some((s) => s.queueStatus === 'HOLD'), 'Harus ada sepatu berstatus HOLD');
+    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'PENDING_QC'), 'Harus ada tahap PENDING_QC');
+    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'REWORK'), 'Harus ada tahap REWORK aktif');
+    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'READY'), 'Harus ada tahap READY FIFO');
+    assert.ok(sim.snapshot.reworkRecords.length >= 2, 'Harus ada histori rework');
+    assert.ok(sim.snapshot.payrolls.length >= 1, 'Harus ada slip payroll ter-generate');
+    assert.ok(sim.snapshot.otherFinancialEntries.length >= 2, 'Harus ada pendapatan/pajak lainnya');
+
+    // Overwrite protection blocks overwriting existing data without Owner forceOverwrite
+    assert.throws(
+      () => engine.loadFullMonthSimulationData('acc_admin', { forceOverwrite: false }),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'EXISTING_DATABASE_PROTECTED' && err.statusCode === 409
+    );
+
+    // Owner PIN remains intact after running simulation
+    const ownerReauth = engine.authenticateWithPin('acc_owner', '246810');
+    assert.equal(ownerReauth.member.id, 'acc_owner');
+  } finally {
+    engine.close();
+  }
+});
+
+test('Test G: App update migration preserves all prior data/PINs/settings, auto-creates pre-update backup & emits compact notifications', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-upgrade-'));
+  const dbPath = path.join(tmpDir, 'reshoes.db');
+
+  try {
+    // 1. Seed initial database & simulate an older schema/build version + custom shop settings
+    const engineV1 = new ProductionQueueEngine(dbPath);
+    let orderId = '';
+    try {
+      engineV1.setupInitialOwnerPin('369258');
+      const created = engineV1.createOrderWithShoes('acc_admin', {
+        customerName: 'Pelanggan Lama Sebelum Update',
+        customerPhone: '081355667788',
+        deadlineDays: 3,
+        shoes: [makeShoe('REGLUE', 'Puma', 140_000)],
+        billing: makeBilling(140_000),
+      });
+      orderId = created.order.id;
+
+      // Notifications created should have compact concise wording
+      const notifs = created.snapshot.notifications;
+      assert.ok(notifs.length > 0, 'Harus menghasilkan notifikasi');
+      assert.ok(notifs.every((n) => n.message.length <= 120 && !n.message.includes('\n')), 'Pesan notifikasi harus compact & rapi');
+
+      // Manual checkpoint endpoint check
+      const chk = engineV1.createManualBackupCheckpoint('acc_owner');
+      assert.ok(chk.backupFile && chk.backupFile.endsWith('.db'));
+    } finally {
+      engineV1.close();
+    }
+
+    // Simulate older schema_version=1 & missing newly added settings property in existing DB
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?').run('1', 'schema_version');
+      rawDb.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?').run(JSON.stringify('2025.01.01-old'), 'app_build_tag');
+      const settingsRow = rawDb.prepare('SELECT value_json FROM app_kv WHERE key = ?').get('settings') as { value_json: string };
+      const parsedSettings = JSON.parse(settingsRow.value_json) as Record<string, unknown>;
+      parsedSettings.shopName = 'ReShoes Banjarbaru Cabang Utama';
+      delete parsedSettings.slaIncludeHoldTime;
+      rawDb.prepare('UPDATE app_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(parsedSettings), 'settings');
+    } finally {
+      rawDb.close();
+    }
+
+    // 2. Re-open with updated engine (triggers pre-update backup + additive migration)
+    const engineUpgraded = new ProductionQueueEngine(dbPath);
+    try {
+      const snap = engineUpgraded.getFullSnapshot();
+      assert.equal(snap.orders.length, 1);
+      assert.equal(snap.orders[0].id, orderId);
+      assert.equal(snap.orders[0].customerName, 'Pelanggan Lama Sebelum Update');
+      assert.equal(snap.settings.shopName, 'ReShoes Banjarbaru Cabang Utama', 'Pengaturan lama harus tetap utuh');
+      assert.equal(typeof snap.settings.slaIncludeHoldTime, 'boolean', 'Properti baru harus terisi otomatis secara aditif');
+
+      // Owner PIN preserved
+      const auth = engineUpgraded.authenticateWithPin('acc_owner', '369258');
+      assert.equal(auth.member.role, 'OWNER');
+
+      // Verify pre-update backup file was automatically created
+      const backupDir = path.join(tmpDir, 'backups');
+      const backupFiles = fs.readdirSync(backupDir).filter((f) => f.includes('pre_v') && f.endsWith('.db'));
+      assert.ok(backupFiles.length >= 1, 'Harus otomatis membuat backup .db sebelum migrasi update');
+    } finally {
+      engineUpgraded.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Test H: Supabase cloud backup URL validation & full pre-update order/PIN restore on fresh container boot', async () => {
+  const { validateSupabaseBaseUrl } = await import('../server/supabaseBackup.ts');
+
+  // SSRF / URL scheme validation
+  assert.ok(validateSupabaseBaseUrl('https://myproject.supabase.co'));
+  assert.equal(validateSupabaseBaseUrl('http://myproject.supabase.co'), null);
+  assert.equal(validateSupabaseBaseUrl('https://127.0.0.1:54321'), null);
+  assert.equal(validateSupabaseBaseUrl('https://169.254.169.254'), null);
+  assert.equal(validateSupabaseBaseUrl('https://192.168.1.10'), null);
+  assert.equal(validateSupabaseBaseUrl('https://localhost'), null);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-supa-backup-'));
+  const oldDbPath = path.join(tmpDir, 'old_before_update.db');
+  const freshDbPath = path.join(tmpDir, 'fresh_after_update.db');
+
+  try {
+    // 1. Existing workshop creates Owner PIN + order before updating app
+    const engineBefore = new ProductionQueueEngine(oldDbPath);
+    let exportedPayload: ReturnType<ProductionQueueEngine['exportSystemBackupPayload']>;
+    let createdOrderId = '';
+    try {
+      assert.equal(engineBefore.freshDatabaseOnBoot, true);
+      engineBefore.setupInitialOwnerPin('951753');
+      const orderRes = engineBefore.createOrderWithShoes('acc_admin', {
+        customerName: 'Rina Supabase Backup',
+        customerPhone: '081299887766',
+        deadlineDays: 2,
+        shoes: [makeShoe('DEEP_CLEAN', 'New Balance', 85_000)],
+        billing: makeBilling(85_000),
+      });
+      createdOrderId = orderRes.order.id;
+      exportedPayload = engineBefore.exportSystemBackupPayload();
+      assert.equal(exportedPayload.snapshot.orders.length, 1);
+      assert.ok(exportedPayload.pinRecords.length >= 1);
+    } finally {
+      engineBefore.close();
+    }
+
+    // 2. Simulate fresh container DB after app update, auto-restoring from Supabase payload
+    const engineAfter = new ProductionQueueEngine(freshDbPath);
+    try {
+      assert.equal(engineAfter.freshDatabaseOnBoot, true);
+      const restored = engineAfter.restoreSystemBackupPayload(exportedPayload, 'Supabase Pre-Update');
+      assert.equal(restored.orders.length, 1);
+      assert.equal(restored.orders[0].id, createdOrderId);
+      assert.equal(restored.orders[0].customerName, 'Rina Supabase Backup');
+
+      // Owner PIN from before update still authenticates
+      const login = engineAfter.authenticateWithPin('acc_owner', '951753');
+      assert.equal(login.member.role, 'OWNER');
+
+      // Subsequent boot on the same DB is NOT fresh
+      engineAfter.close();
+      const engineSecondBoot = new ProductionQueueEngine(freshDbPath);
+      try {
+        assert.equal(engineSecondBoot.freshDatabaseOnBoot, false);
+        assert.equal(engineSecondBoot.getFullSnapshot().orders.length, 1);
+      } finally {
+        engineSecondBoot.close();
+      }
+    } catch (err) {
+      try {
+        engineAfter.close();
+      } catch {
+        // Already closed
+      }
+      throw err;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Edit3, Plus, Settings2, Users } from 'lucide-react';
+import { Edit3, Plus, RefreshCw, Settings2, Users } from 'lucide-react';
 import {
   ModalDialog,
   NumericInput,
@@ -21,8 +21,10 @@ import {
 import { formatRupiah, generateId } from '../utils/formatters';
 
 export const TechniciansScreen: React.FC = () => {
-  const { state, isManager, isOwner, isAdmin, saveTechnician, updateSystemSettings, showToast } = useReShoes();
+  const { state, isManager, isOwner, isAdmin, saveTechnician, updateSystemSettings, syncActiveRates, showToast } = useReShoes();
   const [editingTech, setEditingTech] = useState<Technician | null>(null);
+  const [syncRatesOnTechSave, setSyncRatesOnTechSave] = useState(true);
+  const [syncingPolicy, setSyncingPolicy] = useState(false);
   const [policyMethod, setPolicyMethod] = useState<WagePolicyMethod>(state.settings.wagePolicyMethod ?? 'STAGE_BASED');
   const [hybridPct, setHybridPct] = useState<number>(state.settings.hybridStageSharePct ?? 50);
   const [levelRates, setLevelRates] = useState<Record<TechnicianLevelCode, number>>(
@@ -144,19 +146,46 @@ export const TechniciansScreen: React.FC = () => {
               ))}
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  void updateSystemSettings({
-                    wagePolicyMethod: policyMethod,
-                    hybridStageSharePct: hybridPct,
-                    levelRatesRp: levelRates,
-                  })
-                }
-                className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                disabled={syncingPolicy}
+                onClick={async () => {
+                  setSyncingPolicy(true);
+                  try {
+                    await updateSystemSettings({
+                      wagePolicyMethod: policyMethod,
+                      hybridStageSharePct: hybridPct,
+                      levelRatesRp: levelRates,
+                    });
+                  } finally {
+                    setSyncingPolicy(false);
+                  }
+                }}
+                className="min-h-[38px] rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-bold hover:bg-[var(--surface-secondary)] disabled:opacity-60"
               >
                 Simpan Kebijakan Upah
+              </button>
+              <button
+                type="button"
+                disabled={syncingPolicy}
+                onClick={async () => {
+                  setSyncingPolicy(true);
+                  try {
+                    await updateSystemSettings({
+                      wagePolicyMethod: policyMethod,
+                      hybridStageSharePct: hybridPct,
+                      levelRatesRp: levelRates,
+                    });
+                    await syncActiveRates(`Sinkronisasi kebijakan upah (${policyMethod})`);
+                  } finally {
+                    setSyncingPolicy(false);
+                  }
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingPolicy ? 'animate-spin' : ''}`} />
+                Simpan &amp; Sinkronkan Tugas Aktif
               </button>
             </div>
           </div>
@@ -263,16 +292,19 @@ export const TechniciansScreen: React.FC = () => {
       >
         {editingTech && (
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               if (!editingTech.name.trim()) {
                 showToast('Nama teknisi wajib diisi.', 'warning');
                 return;
               }
-              saveTechnician({
+              await saveTechnician({
                 ...editingTech,
                 id: editingTech.id || generateId('tech'),
               });
+              if (syncRatesOnTechSave) {
+                await syncActiveRates(`Pembaruan tarif dasar teknisi ${editingTech.name}`);
+              }
               setEditingTech(null);
             }}
             className="space-y-3 text-xs"
@@ -371,14 +403,25 @@ export const TechniciansScreen: React.FC = () => {
                 })}
               </div>
             </div>
-            <label className="inline-flex items-center gap-2 font-semibold">
-              <input
-                type="checkbox"
-                checked={editingTech.active}
-                onChange={(e) => setEditingTech({ ...editingTech, active: e.target.checked })}
-              />
-              Status Teknisi Aktif
-            </label>
+            <div className="space-y-2">
+              <label className="inline-flex items-center gap-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={editingTech.active}
+                  onChange={(e) => setEditingTech({ ...editingTech, active: e.target.checked })}
+                />
+                Status Teknisi Aktif
+              </label>
+              <label className="flex items-start gap-2 rounded-xl border border-[var(--info)]/30 bg-[var(--info-bg)]/40 p-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={syncRatesOnTechSave}
+                  onChange={(e) => setSyncRatesOnTechSave(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>Sinkronkan perubahan tarif dasar ke tugas aktif yang belum QC Approved</span>
+              </label>
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

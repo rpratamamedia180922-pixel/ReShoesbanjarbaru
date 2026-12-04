@@ -167,6 +167,10 @@ export const ProductionControlCenterScreen: React.FC = () => {
     const q = woSearch.trim().toLowerCase();
     return activeAssignments
       .filter((a) => {
+        const parentShoe = activeShoes.find((s) => s.id === a.shoeId);
+        if (!parentShoe || parentShoe.status === 'COMPLETED' || parentShoe.queueStatus === 'COMPLETED') {
+          return false;
+        }
         if (activeTab === 'QC') {
           if (a.status !== 'PENDING_QC' && a.status !== 'REWORK') return false;
         } else {
@@ -177,8 +181,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
         if (techFilter !== 'ALL' && a.technicianId !== techFilter) return false;
         if (statusFilter !== 'ALL') {
           if (statusFilter === 'HOLD_BLOCKED') {
-            const shoe = activeShoes.find((s) => s.id === a.shoeId);
-            if (!shoe || (shoe.queueStatus !== 'HOLD' && shoe.queueStatus !== 'BLOCKED')) return false;
+            if (parentShoe.queueStatus !== 'HOLD' && parentShoe.queueStatus !== 'BLOCKED') return false;
           } else if (a.status !== statusFilter) {
             return false;
           }
@@ -202,6 +205,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
     const q = woSearch.trim().toLowerCase();
     return activeShoes
       .filter((s) => {
+        if (s.status === 'COMPLETED' || s.queueStatus === 'COMPLETED') return false;
         const tasks = activeAssignments.filter((a) => a.shoeId === s.id);
         if (serviceFilter !== 'ALL' && s.serviceCode !== serviceFilter) return false;
         if (techFilter !== 'ALL' && !tasks.some((t) => t.technicianId === techFilter)) return false;

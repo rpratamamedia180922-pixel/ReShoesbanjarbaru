@@ -4,6 +4,8 @@ import {
   ArrowRight,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Lock,
   Package,
@@ -14,7 +16,6 @@ import {
   Search,
   ShieldAlert,
   Timer,
-  UserCheck,
   WifiOff,
   Wrench,
 } from 'lucide-react';
@@ -35,7 +36,6 @@ import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
   AssignmentStatus,
-  ORDER_ENTITY_TYPE_LABELS,
   PAIR_INVENTORY_USAGE_LABELS,
   PHOTO_TYPE_LABELS,
   PairInventoryUsageStatus,
@@ -50,9 +50,10 @@ import {
   compressImageFileToDataUrl,
   formatDateTime,
   formatRupiah,
+  formatShortDate,
 } from '../utils/formatters';
 
-type QueueScopeFilter = 'ALL' | 'READY' | 'MINE' | 'REWORK' | 'HELD' | 'COMPLETED';
+type QueueScopeFilter = 'ALL' | 'READY' | 'MINE' | 'REWORK' | 'HELD';
 
 function formatElapsed(ms: number): string {
   const safe = Math.max(0, Math.floor(ms / 1000));
@@ -174,9 +175,10 @@ export const ProductionQueueScreen: React.FC = () => {
   const [usageStatus, setUsageStatus] = useState<PairInventoryUsageStatus>('CONSUMED');
   const [usageNotes, setUsageNotes] = useState('');
 
-  // Quick photo / QR / lightbox state
+  // Quick photo / QR / lightbox / expanded card details state
   const [qrShoe, setQrShoe] = useState<Shoe | null>(null);
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+  const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     const id = setInterval(() => setNowTick(Date.now()), 1000);
@@ -187,7 +189,7 @@ export const ProductionQueueScreen: React.FC = () => {
 
   const activeShoes = useMemo(() => {
     return [...state.shoes]
-      .filter((s) => !s.archived)
+      .filter((s) => !s.archived && s.status !== 'COMPLETED' && s.queueStatus !== 'COMPLETED')
       .sort((a, b) => {
         if (highlightedShoeId && a.id === highlightedShoeId) return -1;
         if (highlightedShoeId && b.id === highlightedShoeId) return 1;
@@ -245,8 +247,6 @@ export const ProductionQueueScreen: React.FC = () => {
         if (!tasks.some((t) => t.status === 'REWORK') && shoe.status !== 'REWORK') return false;
       } else if (scope === 'HELD') {
         if (queueStat !== 'HOLD' && queueStat !== 'BLOCKED') return false;
-      } else if (scope === 'COMPLETED') {
-        if (shoe.status !== 'COMPLETED') return false;
       }
 
       if (!q) return true;
@@ -268,7 +268,6 @@ export const ProductionQueueScreen: React.FC = () => {
     let mine = 0;
     let rework = 0;
     let held = 0;
-    let completed = 0;
     activeShoes.forEach((s) => {
       const tasks = assignmentsByShoe.get(s.id) ?? [];
       const qStat = s.queueStatus ?? 'ACTIVE';
@@ -286,9 +285,8 @@ export const ProductionQueueScreen: React.FC = () => {
       }
       if (tasks.some((t) => t.status === 'REWORK') || s.status === 'REWORK') rework += 1;
       if (qStat === 'HOLD' || qStat === 'BLOCKED') held += 1;
-      if (s.status === 'COMPLETED') completed += 1;
     });
-    return { all: activeShoes.length, ready, mine, rework, held, completed };
+    return { all: activeShoes.length, ready, mine, rework, held };
   }, [activeShoes, assignmentsByShoe, activeTechnician]);
 
   const handleClaim = async (asg: WorkAssignment) => {
@@ -390,10 +388,10 @@ export const ProductionQueueScreen: React.FC = () => {
     : [];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <SectionHeader
-        title="TECHNICIAN PRODUCTION QUEUE"
-        subtitle="Antrean FIFO berurutan (RSQ-...), tracking Reglue 3 tahap, countdown SLA live, pemakaian bahan, dan pengajuan Hold"
+        title="ANTREAN FIFO TEKNISI"
+        subtitle="Urutan kerja berjenjang (RSQ), klaim tahap FIFO, SLA deadline, dan pengajuan Hold"
         action={
           <div className="flex flex-wrap items-center gap-2">
             {activeTechnician && (
@@ -467,7 +465,6 @@ export const ProductionQueueScreen: React.FC = () => {
               { value: 'MINE' as const, label: 'Tugas Aktif', count: counts.mine },
               { value: 'REWORK' as const, label: 'Rework', count: counts.rework },
               { value: 'HELD' as const, label: 'Hold / Blocked', count: counts.held },
-              { value: 'COMPLETED' as const, label: 'Selesai', count: counts.completed },
             ]}
             selected={scope}
             onSelect={setScope}
@@ -496,7 +493,7 @@ export const ProductionQueueScreen: React.FC = () => {
           subtitle="Buat order baru melalui Order & POS atau ubah filter untuk melihat antrean produksi lainnya."
         />
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {filteredShoes.map((shoe) => {
             const order = state.orders.find((o) => o.id === shoe.orderId);
             const tasks = assignmentsByShoe.get(shoe.id) ?? [];
@@ -511,7 +508,6 @@ export const ProductionQueueScreen: React.FC = () => {
             const pendingHoldReq = state.holdRequests.some((hr) => hr.shoeId === shoe.id && hr.status === 'PENDING');
             const pairUsages = state.pairInventoryUsage.filter((u) => u.shoeId === shoe.id);
 
-            // Determine current focal stage: REWORK > IN_PROGRESS > CLAIMED > PENDING_QC > READY > WAITING > last APPROVED
             const activeTask =
               tasks.find((t) => t.status === 'REWORK') ??
               tasks.find((t) => t.status === 'IN_PROGRESS') ??
@@ -529,6 +525,7 @@ export const ProductionQueueScreen: React.FC = () => {
             const canTechOperate = isManager || !activeTechnician || isAssignedToMe;
             const hasRequiredSkill =
               activeTask && (!activeTechnician || activeTechnician.skills.includes(activeTask.requiredSkill));
+            const isExpanded = Boolean(expandedDetails[shoe.id]);
 
             const stageBlocker =
               activeTask && activeTask.status === 'WAITING'
@@ -544,7 +541,7 @@ export const ProductionQueueScreen: React.FC = () => {
             return (
               <ReShoesCard
                 key={shoe.id}
-                className={`space-y-4 ${
+                className={`space-y-2.5 p-3 sm:p-3.5 ${
                   isHighlighted
                     ? 'ring-2 ring-[var(--brand-gold)]'
                     : activeTask?.status === 'READY' && !isHeld
@@ -554,76 +551,34 @@ export const ProductionQueueScreen: React.FC = () => {
                         : ''
                 }`}
               >
-                {/* A. INFORMASI ORDER + B. INFORMASI ANTREAN */}
-                <div className="flex flex-col justify-between gap-4 lg:flex-row">
-                  <div className="flex gap-2.5 sm:gap-3.5">
+                {/* Compact Header */}
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     {thumbPhoto ? (
                       <button
                         type="button"
-                        onClick={() => setLightbox({ url: thumbPhoto, caption: `${shoe.shoeCode} • ${shoe.brand}` })}
-                        className="h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] sm:h-20 sm:w-20"
+                        onClick={() => setLightbox({ url: thumbPhoto, caption: `${shoe.shoeCode} · ${shoe.brand}` })}
+                        className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] sm:h-14 sm:w-14"
                       >
                         <img src={thumbPhoto} alt={shoe.shoeCode} className="h-full w-full object-cover" />
                       </button>
                     ) : (
-                      <div className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-20 sm:w-20">
-                        <Camera className="h-5 w-5" />
-                        <span className="mt-1 text-[9px] font-semibold">Tanpa Foto</span>
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-14 sm:w-14">
+                        <Camera className="h-4 w-4" />
                       </div>
                     )}
 
-                    <div className="min-w-0 space-y-1.5">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {shoe.queueCode && (
-                          <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-xs font-extrabold text-[var(--text-inverted)]">
+                          <span className="font-mono-num rounded bg-[var(--primary)] px-1.5 py-0.5 text-[11px] font-extrabold text-[var(--text-inverted)]">
                             {shoe.queueCode}
                           </span>
                         )}
-                        <span className="font-mono-num rounded-md border border-[var(--border-default)] bg-[var(--surface-secondary)] px-1.5 py-0.5 text-[11px] font-bold">
-                          FIFO #{shoe.globalQueueSeq ?? '-'}
+                        <span className="font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
+                          #{shoe.globalQueueSeq ?? '-'} · {shoe.shoeCode}
                         </span>
-                        <span className="font-mono-num text-sm font-extrabold text-[var(--text-primary)]">
-                          {shoe.shoeCode}
-                        </span>
-                        <StatusBadge label={shoe.serviceName} tone="purple" />
-                        <StatusBadge
-                          label={shoe.entityType === 'PARTNER' ? `Mitra: ${shoe.partnerName || 'B2B'}` : ORDER_ENTITY_TYPE_LABELS.CUSTOMER}
-                          tone={shoe.entityType === 'PARTNER' ? 'gold' : 'neutral'}
-                        />
                         <TransitionFlagDot active={Boolean(shoe.stageTransitionFlag)} />
-                        {isHeld && (
-                          <StatusBadge label={SHOE_QUEUE_STATUS_LABELS[queueStat]} tone="error" />
-                        )}
-                        {pendingHoldReq && !isHeld && (
-                          <StatusBadge label="Hold Pending" tone="warning" />
-                        )}
-                        {shoe.status === 'COMPLETED' && (
-                          <StatusBadge label="WO SELESAI" tone="success" />
-                        )}
-                      </div>
-
-                      <div className="text-xs font-bold text-[var(--text-primary)]">
-                        {shoe.brand}
-                        {shoe.model ? ` ${shoe.model}` : ''}
-                        {shoe.color ? ` · ${shoe.color}` : ''}
-                        {shoe.material ? ` (${shoe.material})` : ''}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-secondary)]">
-                        <span>
-                          {shoe.entityType === 'PARTNER' ? 'Mitra' : 'Pelanggan'}:{' '}
-                          <strong className="text-[var(--text-primary)]">{shoe.partnerName || shoe.customerName}</strong>
-                        </span>
-                        <span>Telp: {maskPhonePrivacy(order?.customerPhone, isManager)}</span>
-                        <span>Order: {shoe.orderNumber}</span>
-                        {pairUsages.length > 0 && (
-                          <span className="text-[var(--info)] font-semibold">
-                            • {pairUsages.length} item bahan tercatat
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
                         <LiveDeadlineBadge
                           deadlineMillis={shoe.deadlineMillis}
                           queueStatus={shoe.queueStatus}
@@ -632,267 +587,262 @@ export const ProductionQueueScreen: React.FC = () => {
                           isCompleted={shoe.status === 'COMPLETED'}
                           slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
                         />
-                        <span>Masuk: {formatDateTime(shoe.createdAt)}</span>
-                        <span>Target: {formatDateTime(shoe.deadlineMillis)}</span>
-                        <span>
-                          Tunggu: <strong className="font-mono-num text-[var(--text-primary)]">{formatWaitDuration(shoe.createdAt, nowTick)}</strong>
+                        {isHeld && <StatusBadge label={SHOE_QUEUE_STATUS_LABELS[queueStat]} tone="error" />}
+                        {!isHeld && pendingHoldReq && <StatusBadge label="Hold Pending" tone="warning" />}
+                        {!isHeld && activeTask?.status === 'REWORK' && <StatusBadge label="Rework" tone="error" />}
+                      </div>
+
+                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        {shoe.brand}
+                        {shoe.model ? ` ${shoe.model}` : ''}
+                        <span className="font-normal text-[var(--text-secondary)]">
+                          {' · '}
+                          {shoe.serviceName}
+                          {' · '}
+                          {shoe.partnerName || shoe.customerName}
                         </span>
                       </div>
                     </div>
                   </div>
 
-                  {/* Queue Status & Action Block */}
-                  <div className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-3 lg:min-w-[295px]">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                          Tahap Saat Ini ({approvedCount}/{tasks.length})
-                        </div>
-                        <div className="mt-0.5 text-sm font-extrabold text-[var(--text-primary)]">
-                          {activeTask ? activeTask.stageName : 'Selesai'}
-                        </div>
-                        {activeTask && (
-                          <div className="text-[11px] text-[var(--text-secondary)]">
-                            Antrean Tahap <span className="font-mono-num font-bold">#{activeTask.queueNumber ?? 1}</span> · Est. {activeTask.estimatedMinutes} mnt ·{' '}
-                            <span className="font-mono-num font-semibold text-[var(--success)]">
-                              {formatRupiah(activeTask.wageSnapshotRp)}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setUsageTargetShoe(shoe);
-                            setUsageItemId(state.inventoryItems.find((i) => i.active)?.id ?? '');
-                            setUsageQty(1);
-                            setUsageStatus('CONSUMED');
-                            setUsageNotes('');
-                          }}
-                          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--primary)]"
-                          title="Catat Pemakaian Bahan per Pasang"
-                        >
-                          <Package className="h-4 w-4" />
-                        </button>
-                        {!isHeld && !pendingHoldReq && shoe.status !== 'COMPLETED' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setHoldTargetShoe(shoe);
-                              setHoldReason('');
-                              setHoldMinutes(120);
-                            }}
-                            className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-bg)] p-1.5 text-[var(--warning)] hover:opacity-90"
-                            title="Ajukan Hold Pekerjaan"
-                          >
-                            <PauseCircle className="h-4 w-4" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setQrShoe(shoe)}
-                          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          title="Lihat Tag QR"
-                        >
-                          <QrCode className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Hold/Block Alert */}
-                    {isHeld && (
-                      <div className="flex items-start gap-2 rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] p-2 text-[11px] font-semibold text-[var(--error)]">
-                        <PauseCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>
-                          {queueStat}: {shoe.holdReason || 'Ditahan sementara oleh supervisor.'}
-                        </span>
-                      </div>
+                  {/* Quick Tools */}
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUsageTargetShoe(shoe);
+                        setUsageItemId(state.inventoryItems.find((i) => i.active)?.id ?? '');
+                        setUsageQty(1);
+                        setUsageStatus('CONSUMED');
+                        setUsageNotes('');
+                      }}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--primary)]"
+                      title="Catat Pemakaian Bahan"
+                    >
+                      <Package className="h-3.5 w-3.5" />
+                    </button>
+                    {!isHeld && !pendingHoldReq && shoe.status !== 'COMPLETED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHoldTargetShoe(shoe);
+                          setHoldReason('');
+                          setHoldMinutes(120);
+                        }}
+                        className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-bg)] p-1.5 text-[var(--warning)] hover:opacity-90"
+                        title="Ajukan Hold"
+                      >
+                        <PauseCircle className="h-3.5 w-3.5" />
+                      </button>
                     )}
-
-                    {/* Controlled Technician Action Area */}
-                    {!isHeld && activeTask && shoe.status !== 'COMPLETED' && (
-                      <div className="space-y-2 pt-1">
-                        {activeTask.status === 'READY' && (
-                          <>
-                            <div className="flex items-center justify-between text-[11px] font-bold text-[var(--info)]">
-                              <span>● GILIRAN SAAT INI (FIFO READY)</span>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || (!hasRequiredSkill && !isManager)}
-                              onClick={() => void handleClaim(activeTask)}
-                              className={`flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 py-2.5 text-xs font-extrabold transition-colors ${
-                                isOfflineOrReconnecting || (!hasRequiredSkill && !isManager)
-                                  ? 'cursor-not-allowed bg-[var(--surface-elevated)] text-[var(--text-muted)]'
-                                  : 'bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]'
-                              }`}
-                            >
-                              <Play className="h-4 w-4" />
-                              {busyAssignmentId === activeTask.id
-                                ? 'Memvalidasi Antrean...'
-                                : !hasRequiredSkill && !isManager
-                                  ? `Butuh Skill ${SERVICE_CODE_LABELS[activeTask.requiredSkill]}`
-                                  : 'AMBIL ANTREAN'}
-                            </button>
-                          </>
-                        )}
-
-                        {activeTask.status === 'WAITING' && (
-                          <div className="space-y-1.5">
-                            <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-bold text-[var(--text-muted)]">
-                              <Lock className="h-3.5 w-3.5 shrink-0" />
-                              <span>Menunggu Giliran</span>
-                            </div>
-                            {stageBlocker && (
-                              <div className="text-[11px] text-[var(--text-secondary)]">
-                                Antrean di depan: <strong className="font-mono-num">{stageBlocker.shoeCode}</strong> (#{stageBlocker.queueNumber ?? 1})
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {activeTask.status === 'LOCKED' && (
-                          <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-bold text-[var(--text-muted)]">
-                            <Lock className="h-3.5 w-3.5 shrink-0" />
-                            <span>Belum Dapat Dimulai (Tahap sebelumnya belum selesai)</span>
-                          </div>
-                        )}
-
-                        {activeTask.status === 'CLAIMED' && (
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-semibold text-[var(--text-secondary)]">PIC: {activeTask.technicianName}</span>
-                              <StatusBadge label="CLAIMED" tone="info" />
-                            </div>
-                            <button
-                              type="button"
-                              disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || !canTechOperate}
-                              onClick={() => void handleStart(activeTask)}
-                              className="flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--info)] px-4 py-2.5 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <Timer className="h-4 w-4" />
-                              {busyAssignmentId === activeTask.id ? 'Memulai...' : 'MULAI PENGERJAAN'}
-                            </button>
-                          </div>
-                        )}
-
-                        {(activeTask.status === 'IN_PROGRESS' || activeTask.status === 'REWORK') && (
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-semibold text-[var(--text-secondary)]">
-                                PIC: {activeTask.technicianName || '-'}
-                              </span>
-                              <span className="font-mono-num inline-flex items-center gap-1 rounded-md bg-[var(--warning-bg)] px-2 py-0.5 font-bold text-[var(--warning)]">
-                                <Clock className="h-3 w-3" />
-                                {activeTask.startedAtMillis ? formatElapsed(nowTick - activeTask.startedAtMillis) : '00:00'}
-                              </span>
-                            </div>
-
-                            {activeTask.status === 'REWORK' && (
-                              <div className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] p-2 text-[11px] text-[var(--error)]">
-                                <strong>PERLU PERBAIKAN:</strong> {activeTask.qcRejectionReason || 'Perbaiki detail hasil QC.'}
-                              </div>
-                            )}
-
-                            <button
-                              type="button"
-                              disabled={isOfflineOrReconnecting || !canTechOperate}
-                              onClick={() => {
-                                setCompleteModalTask(activeTask);
-                                setCompleteNotes(activeTask.workNotes ?? '');
-                              }}
-                              className="flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#167942] px-4 py-2.5 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <CheckCircle2 className="h-4 w-4" />
-                              SELESAI TAHAPAN
-                            </button>
-                          </div>
-                        )}
-
-                        {activeTask.status === 'PENDING_QC' && (
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-bg)] px-3 py-2 text-xs font-bold text-[var(--warning)]">
-                              <span>Menunggu Persetujuan QC</span>
-                            </div>
-                            {isManager && (
-                              <button
-                                type="button"
-                                onClick={() => setCurrentScreen('qc')}
-                                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-bold hover:bg-[var(--surface-secondary)]"
-                              >
-                                <ShieldAlert className="h-3.5 w-3.5" />
-                                Buka Antrean QC
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setQrShoe(shoe)}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      title="Tag QR"
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
 
-                {/* D. PROGRESS TRACKER */}
-                <div className="space-y-2 border-t border-[var(--divider-subtle)] pt-3">
-                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                    <span>Progress Tracker Tahapan</span>
-                    {shoe.serviceCode === 'REGLUE' && (
-                      <span className="text-[var(--info)]">Workflow Reglue: Buffing → Bonding → Assembling</span>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                {/* Unified Compact Stage Stepper + Detail Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
                     {tasks.map((stage, idx) => {
                       const vis = stageStepVisual(stage.status, isHeld);
                       return (
                         <React.Fragment key={stage.id}>
-                          <div
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${vis.chipClass}`}
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${vis.chipClass}`}
+                            title={`${stage.stageName} · ${ASSIGNMENT_STATUS_LABELS[stage.status]}${stage.technicianName ? ` (${stage.technicianName})` : ''}`}
                           >
-                            <span className={`h-2 w-2 shrink-0 rounded-full ${vis.dotClass}`} />
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${vis.dotClass}`} />
                             <span>{stage.stageName}</span>
-                            <span className="opacity-80">· {vis.shortLabel}</span>
-                          </div>
+                            {stage.technicianName && (
+                              <span className="opacity-75">· {stage.technicianName.split(' ')[0]}</span>
+                            )}
+                          </span>
                           {idx < tasks.length - 1 && (
-                            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                           )}
                         </React.Fragment>
                       );
                     })}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setExpandedDetails((prev) => ({ ...prev, [shoe.id]: !prev[shoe.id] }))}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold text-[var(--text-muted)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    <span>Detail ({approvedCount}/{tasks.length})</span>
+                    {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  </button>
                 </div>
 
-                {/* C. INFORMASI TEKNISI / PIC SETIAP TAHAPAN */}
-                <div className="grid grid-cols-1 gap-2 border-t border-[var(--divider-subtle)] pt-3 sm:grid-cols-2 lg:grid-cols-4">
-                  {tasks.map((stage) => {
-                    const lastActivity =
-                      stage.approvedAtMillis ??
-                      stage.completedAtMillis ??
-                      stage.startedAtMillis ??
-                      stage.claimedAtMillis ??
-                      null;
-                    return (
-                      <div
-                        key={stage.id}
-                        className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/40 px-3 py-2 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-bold text-[var(--text-primary)]">{stage.stageName}</span>
-                          <span className="font-mono-num text-[10px] font-semibold text-[var(--text-muted)]">
-                            #{stage.queueNumber ?? 1}
+                {/* Streamlined Action Footer */}
+                <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/55 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="font-extrabold text-[var(--text-primary)]">
+                        {activeTask ? activeTask.stageName : 'Selesai'}
+                      </span>
+                      {activeTask && (
+                        <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                          · #{activeTask.queueNumber ?? 1} ·{' '}
+                          <span className="font-bold text-[var(--success)]">
+                            {formatRupiah(activeTask.wageSnapshotRp)}
                           </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1 text-[var(--text-secondary)]">
-                          <UserCheck className="h-3 w-3 shrink-0" />
-                          <span className="truncate">{stage.technicianName || 'Belum diambil'}</span>
-                        </div>
-                        <div className="mt-0.5 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
-                          <span>{ASSIGNMENT_STATUS_LABELS[stage.status]}</span>
-                          <span>{lastActivity ? formatDateTime(lastActivity) : '-'}</span>
-                        </div>
+                        </span>
+                      )}
+                      {(activeTask?.status === 'IN_PROGRESS' || activeTask?.status === 'REWORK') && (
+                        <span className="font-mono-num inline-flex items-center gap-1 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--warning)]">
+                          <Clock className="h-2.5 w-2.5" />
+                          {activeTask.startedAtMillis ? formatElapsed(nowTick - activeTask.startedAtMillis) : '00:00'}
+                        </span>
+                      )}
+                    </div>
+
+                    {isHeld && (
+                      <div className="truncate text-[11px] font-semibold text-[var(--error)]">
+                        {queueStat}: {shoe.holdReason || 'Ditahan sementara oleh supervisor.'}
                       </div>
-                    );
-                  })}
+                    )}
+                    {!isHeld && activeTask?.status === 'REWORK' && (
+                      <div className="truncate text-[11px] font-semibold text-[var(--error)]">
+                        Rework: {activeTask.qcRejectionReason || 'Perbaiki detail hasil QC.'}
+                      </div>
+                    )}
+                    {!isHeld && activeTask?.status === 'WAITING' && stageBlocker && (
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Antrean depan: <strong className="font-mono-num text-[var(--text-secondary)]">{stageBlocker.shoeCode}</strong> (#{stageBlocker.queueNumber ?? 1})
+                      </div>
+                    )}
+                    {!isHeld && (activeTask?.status === 'CLAIMED' || activeTask?.status === 'IN_PROGRESS') && activeTask.technicianName && (
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        PIC: <span className="font-semibold text-[var(--text-secondary)]">{activeTask.technicianName}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Primary Action CTA */}
+                  {!isHeld && activeTask && shoe.status !== 'COMPLETED' && (
+                    <div className="shrink-0">
+                      {activeTask.status === 'READY' && (
+                        <button
+                          type="button"
+                          disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || (!hasRequiredSkill && !isManager)}
+                          onClick={() => void handleClaim(activeTask)}
+                          className={`inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-extrabold transition-colors sm:w-auto ${
+                            isOfflineOrReconnecting || (!hasRequiredSkill && !isManager)
+                              ? 'cursor-not-allowed bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                              : 'bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]'
+                          }`}
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          {busyAssignmentId === activeTask.id
+                            ? 'Memvalidasi...'
+                            : !hasRequiredSkill && !isManager
+                              ? `Skill ${SERVICE_CODE_LABELS[activeTask.requiredSkill]}`
+                              : 'AMBIL ANTREAN'}
+                        </button>
+                      )}
+
+                      {(activeTask.status === 'WAITING' || activeTask.status === 'LOCKED') && (
+                        <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-muted)] sm:w-auto">
+                          <Lock className="h-3 w-3 shrink-0" />
+                          <span>{activeTask.status === 'WAITING' ? 'Menunggu Giliran' : 'Tahap Terkunci'}</span>
+                        </div>
+                      )}
+
+                      {activeTask.status === 'CLAIMED' && (
+                        <button
+                          type="button"
+                          disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || !canTechOperate}
+                          onClick={() => void handleStart(activeTask)}
+                          className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--info)] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                        >
+                          <Timer className="h-3.5 w-3.5" />
+                          {busyAssignmentId === activeTask.id ? 'Memulai...' : 'MULAI PENGERJAAN'}
+                        </button>
+                      )}
+
+                      {(activeTask.status === 'IN_PROGRESS' || activeTask.status === 'REWORK') && (
+                        <button
+                          type="button"
+                          disabled={isOfflineOrReconnecting || !canTechOperate}
+                          onClick={() => {
+                            setCompleteModalTask(activeTask);
+                            setCompleteNotes(activeTask.workNotes ?? '');
+                          }}
+                          className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#167942] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          SELESAI TAHAPAN
+                        </button>
+                      )}
+
+                      {activeTask.status === 'PENDING_QC' && (
+                        isManager ? (
+                          <button
+                            type="button"
+                            onClick={() => setCurrentScreen('qc')}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-bg)] px-3.5 py-2 text-xs font-bold text-[var(--warning)] hover:opacity-90 sm:w-auto"
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5" />
+                            Buka Antrean QC
+                          </button>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-bg)] px-3 py-1.5 text-[11px] font-bold text-[var(--warning)]">
+                            Menunggu QC
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )}
                 </div>
+
+                {/* Expandable Detailed Metadata & Stage PIC History */}
+                {isExpanded && (
+                  <div className="space-y-2.5 border-t border-[var(--divider-subtle)] pt-2.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[var(--text-secondary)]">
+                      <span>Order: <strong className="text-[var(--text-primary)]">{shoe.orderNumber}</strong></span>
+                      <span>Telp: {maskPhonePrivacy(order?.customerPhone, isManager)}</span>
+                      <span>Masuk: {formatShortDate(shoe.createdAt)}</span>
+                      <span>Target: {formatShortDate(shoe.deadlineMillis)}</span>
+                      <span>Tunggu: <strong className="font-mono-num">{formatWaitDuration(shoe.createdAt, nowTick)}</strong></span>
+                      {pairUsages.length > 0 && (
+                        <span className="font-semibold text-[var(--info)]">{pairUsages.length} bahan tercatat</span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
+                      {tasks.map((stage) => {
+                        const lastActivity =
+                          stage.approvedAtMillis ??
+                          stage.completedAtMillis ??
+                          stage.startedAtMillis ??
+                          stage.claimedAtMillis ??
+                          null;
+                        return (
+                          <div
+                            key={stage.id}
+                            className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)]/40 px-2.5 py-1.5"
+                          >
+                            <div className="flex items-center justify-between font-bold text-[var(--text-primary)]">
+                              <span className="truncate">{stage.stageName}</span>
+                              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">#{stage.queueNumber ?? 1}</span>
+                            </div>
+                            <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                              <span className="truncate">{stage.technicianName || 'Belum diambil'} · {ASSIGNMENT_STATUS_LABELS[stage.status]}</span>
+                              <span>{lastActivity ? formatDateTime(lastActivity) : '-'}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </ReShoesCard>
             );
           })}

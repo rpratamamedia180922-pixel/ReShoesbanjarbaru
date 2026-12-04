@@ -10,6 +10,8 @@ RUN npm run build
 
 ENV NODE_ENV=production
 ENV PORT=8080
+ENV RESHOES_DB_PATH=/app/data/reshoes_production.db
+VOLUME ["/app/data"]
 EXPOSE 8080
 
 CMD ["npm", "start"]

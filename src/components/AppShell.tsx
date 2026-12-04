@@ -18,6 +18,7 @@ import {
   Moon,
   Package,
   Printer,
+  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   Sliders,
@@ -37,7 +38,7 @@ import {
   PRODUCTION_NOTIFICATION_LABELS,
   ProductionNotification,
 } from '../types/models';
-import { formatDateTime } from '../utils/formatters';
+import { formatCompactNotificationTime } from '../utils/formatters';
 
 interface NavEntry {
   id: AppScreenId;
@@ -58,6 +59,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     setCurrentScreen,
     setHighlightedShoeId,
     connectionStatus,
+    isSyncing,
+    refreshFromServer,
     myNotifications,
     unreadNotificationCount,
     markNotificationsRead,
@@ -167,11 +170,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   return (
     <div className="bg-grain-canvas min-h-screen bg-[var(--bg)] text-[var(--text-primary)]">
       {toasts.length > 0 && (
-        <div className="no-print fixed right-4 top-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
+        <div className="no-print fixed right-3 top-3 z-50 flex w-72 max-w-[calc(100vw-1.5rem)] flex-col gap-1.5">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`flex items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold shadow-lg ${
+              className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold leading-snug shadow-lg ${
                 t.tone === 'success'
                   ? 'border-[var(--success)]/30 bg-[var(--success-bg)] text-[var(--success)]'
                   : t.tone === 'error'
@@ -181,8 +184,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                       : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-primary)]'
               }`}
             >
-              <span>{t.message}</span>
-              <button type="button" onClick={() => dismissToast(t.id)} className="opacity-70 hover:opacity-100">
+              <span className="line-clamp-2">{t.message}</span>
+              <button type="button" onClick={() => dismissToast(t.id)} className="shrink-0 opacity-70 hover:opacity-100">
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
@@ -352,12 +355,23 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              {connectionStatus !== 'online' && (
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              {connectionStatus !== 'online' ? (
                 <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2 py-1 text-[11px] font-bold text-[var(--error)]">
                   <WifiOff className="h-3.5 w-3.5" />
-                  {connectionStatus === 'offline' ? 'Offline' : 'Sinkronisasi...'}
+                  {connectionStatus === 'offline' ? 'Offline' : 'Sinkron...'}
                 </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void refreshFromServer(true)}
+                  disabled={isSyncing}
+                  className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                  title="Sinkronkan pembaruan data order & tarif terbaru dari server"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-[var(--success)] ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">{isSyncing ? 'Menyinkron...' : 'Sinkron'}</span>
+                </button>
               )}
 
               {/* In-App Notification Center Trigger */}
@@ -377,23 +391,25 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </button>
 
                 {notifOpen && (
-                  <div className="absolute right-0 top-12 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl sm:w-96">
-                    <div className="flex items-center justify-between border-b border-[var(--border-default)] px-4 py-3">
-                      <div>
-                        <div className="text-xs font-extrabold">Notifikasi Produksi</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
-                          {unreadNotificationCount} belum dibaca
-                        </div>
-                      </div>
+                  <div className="absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl sm:w-[360px]">
+                    <div className="flex items-center justify-between border-b border-[var(--border-default)] px-3 py-2">
                       <div className="flex items-center gap-2">
+                        <span className="text-xs font-extrabold">Notifikasi</span>
+                        {unreadNotificationCount > 0 && (
+                          <span className="font-mono-num rounded-md bg-[var(--error-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--error)]">
+                            {unreadNotificationCount} baru
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
                         {unreadNotificationCount > 0 && (
                           <button
                             type="button"
                             onClick={() => void markNotificationsRead()}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-1 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-0.5 text-[10px] font-semibold hover:bg-[var(--surface-secondary)]"
                           >
                             <CheckCheck className="h-3 w-3" />
-                            Baca Semua
+                            Baca semua
                           </button>
                         )}
                         <button
@@ -401,15 +417,15 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           onClick={() => setNotifOpen(false)}
                           className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--surface-secondary)]"
                         >
-                          <X className="h-4 w-4" />
+                          <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="max-h-96 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
+                    <div className="max-h-80 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
                       {myNotifications.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-[var(--text-muted)]">
-                          Belum ada notifikasi produksi untuk akun ini.
+                        <div className="p-5 text-center text-xs text-[var(--text-muted)]">
+                          Belum ada notifikasi untuk akun ini.
                         </div>
                       ) : (
                         myNotifications.slice(0, 30).map((n) => (
@@ -417,23 +433,29 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                             key={n.id}
                             type="button"
                             onClick={() => handleNotificationClick(n)}
-                            className={`flex w-full flex-col gap-1 px-4 py-3 text-left transition-colors hover:bg-[var(--surface-secondary)] ${
-                              n.isRead ? 'opacity-70' : 'bg-[var(--primary-tint)]/35'
+                            className={`flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors hover:bg-[var(--surface-secondary)] ${
+                              n.isRead ? 'opacity-65' : 'bg-[var(--primary-tint)]/30'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--primary)]">
-                                {PRODUCTION_NOTIFICATION_LABELS[n.notificationType]} · {n.shoeCode}
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {!n.isRead && (
+                                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--error)]" />
+                                )}
+                                <span className="truncate text-[11px] font-extrabold text-[var(--text-primary)]">
+                                  {n.title}
+                                </span>
+                                <span className="shrink-0 rounded bg-[var(--surface-secondary)] px-1 py-px text-[9px] font-bold text-[var(--primary)]">
+                                  {PRODUCTION_NOTIFICATION_LABELS[n.notificationType]}
+                                </span>
+                              </div>
+                              <span className="font-mono-num shrink-0 text-[10px] text-[var(--text-muted)]">
+                                {formatCompactNotificationTime(n.createdAt)}
                               </span>
-                              {!n.isRead && (
-                                <span className="h-2 w-2 rounded-full bg-[var(--error)]" />
-                              )}
                             </div>
-                            <div className="text-xs font-bold text-[var(--text-primary)]">{n.title}</div>
-                            <div className="text-[11px] text-[var(--text-secondary)]">{n.message}</div>
-                            <div className="text-[10px] text-[var(--text-muted)]">
-                              {formatDateTime(n.createdAt)}
-                            </div>
+                            <p className="line-clamp-2 text-[11px] leading-snug text-[var(--text-secondary)]">
+                              {n.message}
+                            </p>
                           </button>
                         ))
                       )}

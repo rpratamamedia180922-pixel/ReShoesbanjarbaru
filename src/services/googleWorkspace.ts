@@ -328,3 +328,75 @@ export async function syncCustomersToGoogleSheets(
     sheetUrl: meta.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${cleanId}/edit`,
   };
 }
+
+export interface DriveBackupFileEntry {
+  id: string;
+  name: string;
+  modifiedTime: string;
+}
+
+export async function uploadBackupToGoogleDrive(
+  backupPayload: unknown,
+  fileName: string
+): Promise<{ fileId: string; name: string; webViewLink: string }> {
+  const token = await ensureAccessToken();
+  const boundary = `reshoes_backup_${Date.now()}`;
+  const metadata = JSON.stringify({
+    name: fileName,
+    mimeType: 'application/json',
+    description: 'ReShoes Banjarbaru full database backup (safe across app updates)',
+  });
+  const body = JSON.stringify(backupPayload);
+  const multipartBody = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    metadata,
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    body,
+    `--${boundary}--`,
+  ].join('\r\n');
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+  if (res.status === 401) {
+    memoryAccessToken = null;
+    throw new Error('Sesi Google OAuth berakhir. Silakan hubungkan ulang Google Drive.');
+  }
+  const parsed = (await res.json()) as { id?: string; name?: string; webViewLink?: string; error?: { message?: string } };
+  if (!res.ok || !parsed.id) {
+    throw new Error(parsed.error?.message || `Gagal mengunggah backup ke Google Drive (HTTP ${res.status}).`);
+  }
+  return {
+    fileId: parsed.id,
+    name: parsed.name || fileName,
+    webViewLink: parsed.webViewLink || `https://drive.google.com/file/d/${parsed.id}/view`,
+  };
+}
+
+export async function listDriveBackups(): Promise<DriveBackupFileEntry[]> {
+  const q = encodeURIComponent("name contains 'reshoes-database-backup' and trashed = false");
+  const data = await googleFetch<{ files?: DriveBackupFileEntry[] }>(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=6&fields=files(id,name,modifiedTime)`,
+    { method: 'GET' }
+  );
+  return data.files ?? [];
+}
+
+export async function downloadBackupFromGoogleDrive(fileId: string): Promise<unknown> {
+  return googleFetch<unknown>(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { method: 'GET' }
+  );
+}

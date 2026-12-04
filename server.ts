@@ -1,28 +1,102 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import { ProductionQueueEngine, QueueEngineError, ServerStateSnapshot } from './server/queueEngine.ts';
 import {
+  fetchLatestPopulatedSupabaseBackup,
+  fetchSupabaseBackupById,
+  getSupabaseBackupStatus,
+  isSupabaseBackupConfigured,
+  pushSupabaseBackup,
+  SUPABASE_BACKUP_MIGRATION_SQL,
+} from './server/supabaseBackup.ts';
+import { WORKSHOP_CLOUD_CONSTANTS } from './src/data/masterData.ts';
+import {
   OrderPhotoDocType,
   OrderStatus,
+  OrderUpdateInput,
   PairInventoryUsageStatus,
   PhotoType,
   ReworkDefectCategory,
+  ServiceTemplate,
   ShoeQueueStatus,
+  ShoeStageEditItem,
 } from './src/types/models.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT
+    ? Number(process.env.DEFAULT_APP_PORT) || 3000
+    : Number(process.env.PORT) || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 1000 * 60 * 60 * 12;
+const revokedTokenIds = new Set<string>();
+
+interface SessionPayload {
+  memberId: string;
+  role: string;
+  jti: string;
+  exp: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  authSession?: SessionPayload;
+}
+
+function createSessionToken(member: { id: string; role: string }): string {
+  const payload: SessionPayload = {
+    memberId: member.id,
+    role: member.role,
+    jti: randomBytes(12).toString('hex'),
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token?: string | null): SessionPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSigB64 = createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  const actualBuf = Buffer.from(sigB64, 'utf8');
+  const expectedBuf = Buffer.from(expectedSigB64, 'utf8');
+  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionPayload;
+    if (!parsed.memberId || !parsed.exp || parsed.exp <= Date.now()) return null;
+    if (parsed.jti && revokedTokenIds.has(parsed.jti)) return null;
+    const { accounts } = queueEngine.getPublicAccounts();
+    const activeMember = accounts.find((m) => m.id === parsed.memberId && m.active);
+    if (!activeMember) return null;
+    return { ...parsed, role: activeMember.role };
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(headerValue?: string | null): string | null {
+  if (!headerValue || typeof headerValue !== 'string') return null;
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  return match ? match[1].trim() : null;
+}
+
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-actor-id, Authorization');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   if (req.method === 'OPTIONS') {
@@ -37,6 +111,42 @@ const httpServer = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 const wsClients = new Set<WebSocket>();
 
+let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSupabaseAutoSyncAt = 0;
+
+function scheduleSupabaseAutoBackup(snapshot: ServerStateSnapshot, event: string): void {
+  if (!isSupabaseBackupConfigured()) return;
+  if (snapshot.settings.autoBackupSupabase === false) return;
+  if (event === 'alerts:scan' || event === 'notifications:read' || event === 'database:restored' || event === 'ws:connected') {
+    return;
+  }
+  const hasMeaningfulData = snapshot.orders.length > 0 || snapshot.customers.length > 0;
+  if (!hasMeaningfulData && event !== 'member:pin_updated' && event !== 'state:patch') {
+    return;
+  }
+  if (supabaseSyncTimer) {
+    clearTimeout(supabaseSyncTimer);
+  }
+  const delayMs = Date.now() - lastSupabaseAutoSyncAt < 30_000 ? 30_000 : 8_000;
+  supabaseSyncTimer = setTimeout(() => {
+    supabaseSyncTimer = null;
+    if (!isSupabaseBackupConfigured()) return;
+    try {
+      const payload = queueEngine.exportSystemBackupPayload();
+      lastSupabaseAutoSyncAt = Date.now();
+      void pushSupabaseBackup({
+        workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
+        label: 'auto_sync',
+        appBuildTag: queueEngine.getAppBuildTag(),
+        createdBy: 'Auto-Sync',
+        payload,
+      }).catch(() => undefined);
+    } catch {
+      // Ignore background Supabase sync error
+    }
+  }, delayMs);
+}
+
 function broadcastSnapshot(event: string, snapshot: ServerStateSnapshot): void {
   const payload = JSON.stringify({
     type: 'state:sync',
@@ -49,6 +159,7 @@ function broadcastSnapshot(event: string, snapshot: ServerStateSnapshot): void {
       client.send(payload);
     }
   }
+  scheduleSupabaseAutoBackup(snapshot, event);
 }
 
 httpServer.on('upgrade', (req, socket, head) => {
@@ -62,31 +173,75 @@ httpServer.on('upgrade', (req, socket, head) => {
   }
 });
 
-wss.on('connection', (ws) => {
-  wsClients.add(ws);
-  try {
-    ws.send(
-      JSON.stringify({
-        type: 'state:sync',
-        event: 'ws:connected',
-        timestamp: Date.now(),
-        snapshot: queueEngine.getFullSnapshot(),
-      })
-    );
-  } catch {
-    // Ignore initial send error
-  }
+wss.on('connection', (ws, req) => {
+  const authorizeSocket = (token: string | null) => {
+    const session = verifySessionToken(token);
+    if (!session) return false;
+    if (!wsClients.has(ws)) {
+      wsClients.add(ws);
+    }
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'state:sync',
+          event: 'ws:connected',
+          timestamp: Date.now(),
+          snapshot: queueEngine.getFullSnapshot(),
+        })
+      );
+    } catch {
+      // Ignore initial send error
+    }
+    return true;
+  };
+
+  const initialToken = (() => {
+    try {
+      const parsedUrl = new URL(req.url ?? '/ws', 'http://localhost');
+      return parsedUrl.searchParams.get('token');
+    } catch {
+      return null;
+    }
+  })();
+
+  let authenticated = authorizeSocket(initialToken);
+  const authTimer = authenticated
+    ? null
+    : setTimeout(() => {
+        if (!authenticated && ws.readyState === WebSocket.OPEN) {
+          ws.close(1008, 'Authentication required');
+        }
+      }, 4000);
+
+  ws.on('message', (raw) => {
+    if (authenticated) return;
+    try {
+      const msg = JSON.parse(raw.toString()) as { type?: string; token?: string };
+      if (msg.type === 'auth' && msg.token) {
+        authenticated = authorizeSocket(msg.token);
+        if (authenticated && authTimer) {
+          clearTimeout(authTimer);
+        } else if (!authenticated && ws.readyState === WebSocket.OPEN) {
+          ws.close(1008, 'Invalid token');
+        }
+      }
+    } catch {
+      // Ignore malformed auth packet
+    }
+  });
+
   ws.on('close', () => {
+    if (authTimer) clearTimeout(authTimer);
     wsClients.delete(ws);
   });
   ws.on('error', () => {
+    if (authTimer) clearTimeout(authTimer);
     wsClients.delete(ws);
   });
 });
 
 function actorIdFromReq(req: Request): string | undefined {
-  const headerVal = req.header('x-actor-id');
-  return typeof headerVal === 'string' && headerVal.trim() ? headerVal.trim() : undefined;
+  return (req as AuthenticatedRequest).authSession?.memberId;
 }
 
 function handleRouteError(res: Response, err: unknown): void {
@@ -98,8 +253,108 @@ function handleRouteError(res: Response, err: unknown): void {
   res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
 }
 
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req.header('authorization'));
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({
+      error: 'Sesi login tidak valid atau telah berakhir. Silakan login kembali dengan PIN.',
+      code: 'UNAUTHORIZED',
+    });
+    return;
+  }
+  (req as AuthenticatedRequest).authSession = session;
+  next();
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, clients: wsClients.size, timestamp: Date.now() });
+});
+
+app.get('/api/auth/accounts', (_req, res) => {
+  try {
+    res.json(queueEngine.getPublicAccounts());
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/auth/setup-owner-pin', (req, res) => {
+  try {
+    const { pin } = (req.body as { pin?: string }) ?? {};
+    const result = queueEngine.setupInitialOwnerPin(String(pin ?? ''));
+    const token = createSessionToken(result.member);
+    broadcastSnapshot('member:pin_updated', result.snapshot);
+    res.json({ token, member: result.member, snapshot: result.snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const { memberId, pin } = (req.body as { memberId?: string; pin?: string }) ?? {};
+    const result = queueEngine.authenticateWithPin(String(memberId ?? ''), String(pin ?? ''));
+    const token = createSessionToken(result.member);
+    res.json({ token, member: result.member, snapshot: result.snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.use('/api', (req, res, next) => {
+  if (
+    req.path === '/health' ||
+    req.path === '/auth/accounts' ||
+    req.path === '/auth/setup-owner-pin' ||
+    req.path === '/auth/login'
+  ) {
+    next();
+    return;
+  }
+  requireAuth(req, res, next);
+});
+
+app.get('/api/auth/session', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    const snapshot = queueEngine.getFullSnapshot();
+    const member = snapshot.members.find((m) => m.id === actorId && m.active);
+    if (!member) {
+      res.status(401).json({ error: 'Sesi tidak ditemukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    res.json({ member, snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const jti = (req as AuthenticatedRequest).authSession?.jti;
+  if (jti) revokedTokenIds.add(jti);
+  res.json({ ok: true });
+});
+
+app.post('/api/members', (req, res) => {
+  try {
+    const snapshot = queueEngine.upsertWorkshopMember(actorIdFromReq(req), req.body);
+    broadcastSnapshot('member:saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/members/:id/pin', (req, res) => {
+  try {
+    const { pin } = (req.body as { pin?: string }) ?? {};
+    const snapshot = queueEngine.setMemberPin(actorIdFromReq(req), req.params.id, String(pin ?? ''));
+    broadcastSnapshot('member:pin_updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
 });
 
 app.get('/api/state', (_req, res) => {
@@ -119,6 +374,28 @@ app.post('/api/state/sync', (req, res) => {
     const snapshot = queueEngine.syncNonQueueCollections(actorIdFromReq(req), body.patch ?? {}, body.auditEntry);
     broadcastSnapshot('state:patch', snapshot);
     res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/templates/save', (req, res) => {
+  try {
+    const { template, syncActiveRates } = (req.body as { template: ServiceTemplate; syncActiveRates?: boolean }) ?? {};
+    const snapshot = queueEngine.saveServiceTemplate(actorIdFromReq(req), template, syncActiveRates !== false);
+    broadcastSnapshot('template:saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/rates/sync-active', (req, res) => {
+  try {
+    const { reason } = (req.body as { reason?: string }) ?? {};
+    const result = queueEngine.syncActiveAssignmentRates(actorIdFromReq(req), { reason });
+    broadcastSnapshot('rates:synced', result.snapshot);
+    res.json(result);
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -175,11 +452,32 @@ app.post('/api/orders/:id/photos', (req, res) => {
   }
 });
 
+app.patch('/api/orders/:id', (req, res) => {
+  try {
+    const snapshot = queueEngine.updateOrderDetails(actorIdFromReq(req), req.params.id, req.body as OrderUpdateInput);
+    broadcastSnapshot('order:updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.patch('/api/orders/:id/status', (req, res) => {
   try {
     const { status } = req.body as { status: OrderStatus };
     const snapshot = queueEngine.updateOrderStatus(actorIdFromReq(req), req.params.id, status);
     broadcastSnapshot('order:status', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/shoes/:id/stages', (req, res) => {
+  try {
+    const { stages } = (req.body as { stages?: ShoeStageEditItem[] }) ?? {};
+    const snapshot = queueEngine.updateShoeStages(actorIdFromReq(req), req.params.id, stages ?? []);
+    broadcastSnapshot('shoe:stages_updated', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -537,9 +835,24 @@ app.post('/api/queue/scan-alerts', (_req, res) => {
 
 app.post('/api/demo/load', (req, res) => {
   try {
-    const snapshot = queueEngine.loadDemoWorkshopData(actorIdFromReq(req));
+    const forceOverwrite = Boolean((req.body as { forceOverwrite?: boolean } | undefined)?.forceOverwrite);
+    const snapshot = queueEngine.loadDemoWorkshopData(actorIdFromReq(req), forceOverwrite);
     broadcastSnapshot('demo:loaded', snapshot);
     res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/demo/load-month', (req, res) => {
+  try {
+    const body = (req.body as { forceOverwrite?: boolean; days?: number } | undefined) ?? {};
+    const result = queueEngine.loadFullMonthSimulationData(actorIdFromReq(req), {
+      forceOverwrite: Boolean(body.forceOverwrite),
+      days: typeof body.days === 'number' ? body.days : 30,
+    });
+    broadcastSnapshot('demo:month_loaded', result.snapshot);
+    res.json(result);
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -550,6 +863,115 @@ app.post('/api/demo/clear', (req, res) => {
     const snapshot = queueEngine.clearAllOperationalData(actorIdFromReq(req));
     broadcastSnapshot('demo:cleared', snapshot);
     res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/backup/status', (req, res) => {
+  try {
+    res.json(queueEngine.getDatabasePersistenceInfo(actorIdFromReq(req)));
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/create', (req, res) => {
+  try {
+    res.json(queueEngine.createManualBackupCheckpoint(actorIdFromReq(req)));
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/backup/export', (req, res) => {
+  try {
+    const backup = queueEngine.exportPortableBackup(actorIdFromReq(req));
+    res.json(backup);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/restore', (req, res) => {
+  try {
+    const snapshot = queueEngine.restorePortableBackup(actorIdFromReq(req), req.body);
+    broadcastSnapshot('database:restored', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/backup/supabase/status', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || session.role !== 'OWNER') {
+    res.status(403).json({ error: 'Hanya Owner yang dapat mengelola backup Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+    return;
+  }
+  try {
+    const status = await getSupabaseBackupStatus(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
+    res.json({ ...status, setupSql: SUPABASE_BACKUP_MIGRATION_SQL });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/supabase/push', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || session.role !== 'OWNER') {
+    res.status(403).json({ error: 'Hanya Owner yang dapat mencadangkan database ke Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+    return;
+  }
+  try {
+    const { label } = (req.body as { label?: string } | undefined) ?? {};
+    const payload = queueEngine.exportPortableBackup(actorIdFromReq(req));
+    const actor = payload.snapshot.members.find((m) => m.id === session.memberId);
+    const pushRes = await pushSupabaseBackup({
+      workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
+      label: typeof label === 'string' && label.trim() ? label.trim() : 'pre_update',
+      appBuildTag: queueEngine.getAppBuildTag(),
+      createdBy: actor?.displayName || 'Owner',
+      payload,
+    });
+    if (!pushRes.ok) {
+      res.status(pushRes.needsTableSetup ? 424 : 502).json({
+        error: pushRes.error,
+        needsTableSetup: Boolean(pushRes.needsTableSetup),
+      });
+      return;
+    }
+    lastSupabaseAutoSyncAt = Date.now();
+    const status = await getSupabaseBackupStatus(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
+    res.json({
+      backup: pushRes.backup,
+      status: { ...status, setupSql: SUPABASE_BACKUP_MIGRATION_SQL },
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/supabase/restore', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || session.role !== 'OWNER') {
+    res.status(403).json({ error: 'Hanya Owner yang dapat memulihkan database dari Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+    return;
+  }
+  try {
+    const { backupId } = (req.body as { backupId?: string } | undefined) ?? {};
+    if (!backupId || typeof backupId !== 'string') {
+      res.status(400).json({ error: 'ID backup Supabase wajib dipilih.' });
+      return;
+    }
+    const fetched = await fetchSupabaseBackupById(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID, backupId);
+    if (!fetched.ok) {
+      res.status(404).json({ error: fetched.error });
+      return;
+    }
+    const snapshot = queueEngine.restorePortableBackup(actorIdFromReq(req), fetched.payload);
+    broadcastSnapshot('database:restored', snapshot);
+    res.json({ snapshot, summary: fetched.summary });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -604,6 +1026,11 @@ ATURAN KETAT:
 5. Jawab langsung isi analisis tanpa basa-basi pembuka.`;
 
 app.post('/api/owner/ai-analysis', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || session.role !== 'OWNER') {
+    res.status(403).json({ error: 'Hanya Owner yang dapat mengakses analisis keuangan AI.' });
+    return;
+  }
   const { payload } = req.body as { payload?: string };
   if (!payload || typeof payload !== 'string' || !payload.trim()) {
     res.status(400).json({ error: 'Payload ringkasan keuangan tidak boleh kosong.' });
@@ -654,7 +1081,42 @@ Susun narasi analisis keuangan eksekutif sesuai kerangka What Happened, So What,
   }
 });
 
+async function runSupabaseStartupLifecycle(): Promise<void> {
+  if (!isSupabaseBackupConfigured()) return;
+  try {
+    if (queueEngine.freshDatabaseOnBoot) {
+      const latest = await fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
+      if (latest && (latest.payload.snapshot.orders.length > 0 || (latest.payload.pinRecords?.length ?? 0) > 0)) {
+        queueEngine.restoreSystemBackupPayload(
+          latest.payload,
+          `Auto-restore Supabase pasca update (${latest.summary.backupLabel})`
+        );
+        console.log(
+          `[Supabase Recovery] Restored ${latest.summary.ordersCount} orders & ${latest.payload.pinRecords?.length ?? 0} PINs from backup ${latest.summary.id}`
+        );
+      }
+    } else if (queueEngine.upgradedOnBoot) {
+      const payload = queueEngine.exportSystemBackupPayload();
+      const pushed = await pushSupabaseBackup({
+        workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
+        label: 'pre_update',
+        appBuildTag: queueEngine.getAppBuildTag(),
+        createdBy: 'System Pre-Update',
+        payload,
+      });
+      if (pushed.ok) {
+        lastSupabaseAutoSyncAt = Date.now();
+        console.log(`[Supabase Pre-Update Backup] Saved snapshot ${pushed.backup.id} (${pushed.backup.ordersCount} orders)`);
+      }
+    }
+  } catch {
+    // Non-blocking startup lifecycle
+  }
+}
+
 async function startServer() {
+  await runSupabaseStartupLifecycle();
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));

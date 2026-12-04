@@ -5,6 +5,7 @@ import {
   BarChart3,
   Bell,
   Building2,
+  CalendarRange,
   CheckCircle2,
   ClipboardList,
   DollarSign,
@@ -42,7 +43,10 @@ export const DashboardScreen: React.FC = () => {
     setCurrentScreen,
     ownerAnalytics,
     loadDemoWorkshopData,
+    loadFullMonthSimulationData,
   } = useReShoes();
+
+  const [simulatingMonth, setSimulatingMonth] = useState(false);
 
   const currentMonth = currentPeriodMonth();
   const activeOrders = state.orders.filter((o) => !o.archived && o.status !== 'COMPLETED');
@@ -250,14 +254,33 @@ export const DashboardScreen: React.FC = () => {
 
           <div className="flex flex-wrap gap-2">
             {state.orders.length === 0 && isManager && (
-              <button
-                type="button"
-                onClick={loadDemoWorkshopData}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#FACC15] px-3.5 py-2 text-xs font-bold text-[#0F172A] hover:opacity-95"
-              >
-                <Sparkles className="h-4 w-4" />
-                Muat Contoh Workshop
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={simulatingMonth}
+                  onClick={async () => {
+                    setSimulatingMonth(true);
+                    try {
+                      await loadFullMonthSimulationData(false);
+                    } finally {
+                      setSimulatingMonth(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#FACC15] px-3.5 py-2 text-xs font-bold text-[#0F172A] hover:opacity-95 disabled:opacity-60"
+                >
+                  <CalendarRange className="h-4 w-4" />
+                  {simulatingMonth ? 'Menyiapkan 30 Hari...' : 'Simulasi 1 Bulan (30 Hari)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={simulatingMonth}
+                  onClick={() => { void loadDemoWorkshopData(false); }}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20 disabled:opacity-60"
+                >
+                  <Sparkles className="h-4 w-4 text-[#FACC15]" />
+                  Demo Cepat (3 Order)
+                </button>
+              </>
             )}
             {isOwner && (
               <button

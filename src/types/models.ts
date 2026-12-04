@@ -400,7 +400,9 @@ export interface WorkshopMember {
   role: AppRole;
   slotCode: string;
   linkedTechnicianId?: string | null;
-  pinCode: string;
+  pinCode?: string;
+  hasPin?: boolean;
+  pinUpdatedAt?: number | null;
   active: boolean;
   createdAt: number;
   updatedAt: number;
@@ -818,6 +820,7 @@ export interface SystemSettings {
   deadlineWarningHours?: number;
   deadlineCriticalHours?: number;
   slaIncludeHoldTime?: boolean;
+  autoBackupSupabase?: boolean;
   updatedAt: number;
 }
 
@@ -1345,3 +1348,47 @@ export type AppScreenId =
   | 'archive'
   | 'audit_profile'
   | 'owner_financial_center';
+
+export interface ShoeUpdateInput {
+  id: string;
+  brand: string;
+  model?: string | null;
+  color?: string | null;
+  material?: string | null;
+  initialConditionNotes?: string | null;
+  posPriceRp: number;
+  directMaterialCostRp: number;
+  deadlineMillis?: number;
+}
+
+export interface OrderUpdateInput {
+  entityType?: OrderEntityType;
+  customerId?: string | null;
+  partnerId?: string | null;
+  customerName: string;
+  customerPhone?: string | null;
+  partnerOrderNumber?: string | null;
+  notes?: string | null;
+  orderSource?: OrderSource;
+  deadlineMillis?: number;
+  expressFeeRp?: number;
+  deliveryFeeRp?: number;
+  discountRp?: number;
+  otherDirectCostRp?: number;
+  shoes?: ShoeUpdateInput[];
+}
+
+export interface ShoeStageEditItem {
+  id?: string;
+  serviceCode: ServiceCode;
+  serviceName: string;
+  stageCode: string;
+  stageName: string;
+  requiredSkill: ServiceCode;
+  estimatedMinutes: number;
+  wageSnapshotRp: number;
+  requireQc: boolean;
+  requirePhotoBefore: boolean;
+  requirePhotoProcess: boolean;
+  requirePhotoAfter: boolean;
+}

@@ -1,11 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Building2,
   Camera,
   CheckCircle2,
   Clock,
   CreditCard,
   Edit3,
+  Layers,
+  Lock,
   MessageCircle,
   Package,
   Plus,
@@ -35,6 +39,8 @@ import {
 import { defaultCatalogForServiceCode } from '../data/masterData';
 import { useReShoes } from '../store/ReShoesContext';
 import {
+  ASSIGNMENT_STATUS_LABELS,
+  AssignmentStatus,
   FINANCIAL_CATEGORY_LABELS,
   MasterServiceItem,
   NewShoeInput,
@@ -46,6 +52,7 @@ import {
   OrderPhotoDocType,
   OrderSource,
   OrderStatus,
+  OrderUpdateInput,
   PAIR_INVENTORY_USAGE_LABELS,
   PAYMENT_TX_TYPE_LABELS,
   PairInventoryUsageStatus,
@@ -54,6 +61,8 @@ import {
   ServiceCode,
   Shoe,
   ShoeServiceLine,
+  ShoeStageEditItem,
+  ShoeUpdateInput,
 } from '../types/models';
 import {
   buildPlainTextReceipt,
@@ -161,6 +170,8 @@ export const OrdersScreen: React.FC = () => {
     reverseOrderPayment,
     updateShoeFinancials,
     updateShoeDeadline,
+    updateOrderDetails,
+    updateShoeStages,
     addPairInventoryUsage,
     updatePairInventoryUsageStatus,
     addPhotosToOrder,
@@ -246,6 +257,31 @@ export const OrdersScreen: React.FC = () => {
   const [waDraftBody, setWaDraftBody] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Order | null>(null);
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+
+  // Edit Order Modal state
+  const [editingOrder, setEditingOrder] = useState<Order | null>(null);
+  const [editOrderEntityType, setEditOrderEntityType] = useState<OrderEntityType>('CUSTOMER');
+  const [editOrderCustomerId, setEditOrderCustomerId] = useState<string>('');
+  const [editOrderPartnerId, setEditOrderPartnerId] = useState<string>('');
+  const [editOrderCustomerName, setEditOrderCustomerName] = useState('');
+  const [editOrderCustomerPhone, setEditOrderCustomerPhone] = useState('');
+  const [editOrderPartnerOrderNumber, setEditOrderPartnerOrderNumber] = useState('');
+  const [editOrderSource, setEditOrderSource] = useState<OrderSource>('POS_COUNTER');
+  const [editOrderDeadlineDate, setEditOrderDeadlineDate] = useState('');
+  const [editOrderDeadlineDays, setEditOrderDeadlineDays] = useState(2);
+  const [editOrderExpressFeeRp, setEditOrderExpressFeeRp] = useState(0);
+  const [editOrderDeliveryFeeRp, setEditOrderDeliveryFeeRp] = useState(0);
+  const [editOrderDiscountRp, setEditOrderDiscountRp] = useState(0);
+  const [editOrderNotes, setEditOrderNotes] = useState('');
+  const [editOrderShoes, setEditOrderShoes] = useState<Array<ShoeUpdateInput & { shoeCode: string; serviceName: string }>>([]);
+  const [savingOrderEdit, setSavingOrderEdit] = useState(false);
+
+  // Edit Shoe Stages Modal state
+  const [stageModalShoe, setStageModalShoe] = useState<Shoe | null>(null);
+  const [stageDrafts, setStageDrafts] = useState<
+    Array<ShoeStageEditItem & { keyId: string; status: AssignmentStatus; lockedApproved: boolean }>
+  >([]);
+  const [savingShoeStages, setSavingShoeStages] = useState(false);
 
   const selectedPartner = useMemo(
     () => state.partners.find((p) => p.id === selectedPartnerId) ?? null,
@@ -540,6 +576,185 @@ export const OrdersScreen: React.FC = () => {
     }
   };
 
+  const openEditOrderModal = (order: Order) => {
+    const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
+    setEditingOrder(order);
+    setEditOrderEntityType(order.entityType ?? 'CUSTOMER');
+    setEditOrderCustomerId(order.customerId ?? '');
+    setEditOrderPartnerId(order.partnerId ?? '');
+    setEditOrderCustomerName(order.partnerName || order.customerName);
+    setEditOrderCustomerPhone(order.customerPhone ?? '');
+    setEditOrderPartnerOrderNumber(order.partnerOrderNumber ?? '');
+    setEditOrderSource(order.orderSource);
+    setEditOrderDeadlineDate(formatDateInput(order.deadlineMillis));
+    setEditOrderDeadlineDays(diffDaysFromNow(order.deadlineMillis));
+    setEditOrderExpressFeeRp(order.expressFeeRp ?? 0);
+    setEditOrderDeliveryFeeRp(order.deliveryFeeRp ?? 0);
+    setEditOrderDiscountRp(order.discountRp ?? 0);
+    setEditOrderNotes(order.notes ?? '');
+    setEditOrderShoes(
+      orderShoes.map((s) => ({
+        id: s.id,
+        shoeCode: s.shoeCode,
+        serviceName: s.serviceName,
+        brand: s.brand,
+        model: s.model ?? '',
+        color: s.color ?? '',
+        material: s.material ?? '',
+        initialConditionNotes: s.initialConditionNotes ?? '',
+        posPriceRp: s.posPriceRp,
+        directMaterialCostRp: s.directMaterialCostRp,
+        deadlineMillis: s.deadlineMillis,
+      }))
+    );
+  };
+
+  const handleEditOrderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingOrder || savingOrderEdit) return;
+    if (!editOrderCustomerName.trim()) {
+      showToast('Nama pelanggan atau mitra wajib diisi.', 'warning');
+      return;
+    }
+    setSavingOrderEdit(true);
+    try {
+      const payload: OrderUpdateInput = {
+        entityType: editOrderEntityType,
+        customerId: editOrderEntityType === 'CUSTOMER' ? editOrderCustomerId || null : null,
+        partnerId: editOrderEntityType === 'PARTNER' ? editOrderPartnerId || null : null,
+        customerName: editOrderCustomerName.trim(),
+        customerPhone: editOrderCustomerPhone.trim() || null,
+        partnerOrderNumber: editOrderEntityType === 'PARTNER' ? editOrderPartnerOrderNumber.trim() || null : null,
+        notes: editOrderNotes.trim() || null,
+        orderSource: editOrderSource,
+        deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
+        expressFeeRp: Math.max(0, editOrderExpressFeeRp),
+        deliveryFeeRp: Math.max(0, editOrderDeliveryFeeRp),
+        discountRp: Math.max(0, editOrderDiscountRp),
+        shoes: editOrderShoes.map((s) => ({
+          id: s.id,
+          brand: s.brand.trim() || 'Sepatu',
+          model: s.model?.trim() || null,
+          color: s.color?.trim() || null,
+          material: s.material?.trim() || null,
+          initialConditionNotes: s.initialConditionNotes?.trim() || null,
+          posPriceRp: Math.max(0, s.posPriceRp),
+          directMaterialCostRp: Math.max(0, s.directMaterialCostRp),
+          deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
+        })),
+      };
+      const res = await updateOrderDetails(editingOrder.id, payload);
+      if (res.ok) {
+        setEditingOrder(null);
+      }
+    } finally {
+      setSavingOrderEdit(false);
+    }
+  };
+
+  const openStageEditorModal = (shoe: Shoe) => {
+    const shoeAssignments = state.assignments
+      .filter((a) => a.shoeId === shoe.id && !a.archived)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    setStageModalShoe(shoe);
+    setStageDrafts(
+      shoeAssignments.map((a) => ({
+        keyId: a.id,
+        id: a.id,
+        serviceCode: a.serviceCode,
+        serviceName: a.serviceName,
+        stageCode: a.stageCode,
+        stageName: a.stageName,
+        requiredSkill: a.requiredSkill,
+        estimatedMinutes: a.estimatedMinutes,
+        wageSnapshotRp: a.wageSnapshotRp,
+        requireQc: a.requireQc,
+        requirePhotoBefore: a.requirePhotoBefore,
+        requirePhotoProcess: a.requirePhotoProcess,
+        requirePhotoAfter: a.requirePhotoAfter,
+        status: a.status,
+        lockedApproved: a.status === 'APPROVED',
+      }))
+    );
+  };
+
+  const addDraftShoeStage = () => {
+    if (!stageModalShoe) return;
+    const nextIdx = stageDrafts.length + 1;
+    setStageDrafts((prev) => [
+      ...prev,
+      {
+        keyId: generateId('stg_draft'),
+        serviceCode: stageModalShoe.serviceCode,
+        serviceName: stageModalShoe.serviceName,
+        stageCode: `EXTRA_${nextIdx}_${Date.now().toString().slice(-4)}`,
+        stageName: `Tahap Tambahan ${nextIdx}`,
+        requiredSkill: stageModalShoe.serviceCode,
+        estimatedMinutes: 20,
+        wageSnapshotRp: 15_000,
+        requireQc: true,
+        requirePhotoBefore: false,
+        requirePhotoProcess: false,
+        requirePhotoAfter: true,
+        status: 'LOCKED',
+        lockedApproved: false,
+      },
+    ]);
+  };
+
+  const moveEditableStage = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= stageDrafts.length) return;
+    if (stageDrafts[idx]?.lockedApproved || stageDrafts[target]?.lockedApproved) return;
+    setStageDrafts((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
+
+  const removeDraftStage = (idx: number) => {
+    if (stageDrafts[idx]?.lockedApproved) return;
+    if (stageDrafts.length <= 1) {
+      showToast('Sepatu wajib memiliki minimal 1 tahapan kerja.', 'warning');
+      return;
+    }
+    setStageDrafts((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleSaveShoeStages = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stageModalShoe || savingShoeStages) return;
+    if (stageDrafts.length === 0) {
+      showToast('Minimal 1 tahapan wajib tersedia.', 'warning');
+      return;
+    }
+    setSavingShoeStages(true);
+    try {
+      const payload: ShoeStageEditItem[] = stageDrafts.map((s) => ({
+        id: s.id,
+        serviceCode: s.serviceCode,
+        serviceName: s.serviceName,
+        stageCode: s.stageCode,
+        stageName: s.stageName.trim() || 'Tahap Pengerjaan',
+        requiredSkill: s.requiredSkill,
+        estimatedMinutes: Math.max(5, s.estimatedMinutes || 15),
+        wageSnapshotRp: Math.max(0, s.wageSnapshotRp || 0),
+        requireQc: Boolean(s.requireQc),
+        requirePhotoBefore: Boolean(s.requirePhotoBefore),
+        requirePhotoProcess: Boolean(s.requirePhotoProcess),
+        requirePhotoAfter: Boolean(s.requirePhotoAfter),
+      }));
+      const res = await updateShoeStages(stageModalShoe.id, payload);
+      if (res.ok) {
+        setStageModalShoe(null);
+      }
+    } finally {
+      setSavingShoeStages(false);
+    }
+  };
+
   if (!isManager) {
     return (
       <EmptyStateCard
@@ -739,7 +954,7 @@ export const OrdersScreen: React.FC = () => {
                             )}
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center justify-end gap-1.5">
+                        <div className="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
@@ -775,6 +990,17 @@ export const OrdersScreen: React.FC = () => {
                           >
                             <QrCode className="h-3.5 w-3.5" />
                           </button>
+                          {!shoe.archived && (
+                            <button
+                              type="button"
+                              onClick={() => openStageEditorModal(shoe)}
+                              className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-bold hover:bg-[var(--surface-secondary)]"
+                              title="Ubah, Tambah, atau Hapus Tahapan Sepatu"
+                            >
+                              <Layers className="h-3.5 w-3.5 text-[var(--primary)]" />
+                              <span>Tahap</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -838,6 +1064,16 @@ export const OrdersScreen: React.FC = () => {
                       <Printer className="h-3.5 w-3.5" />
                       Kwitansi & WA
                     </button>
+                    {!order.archived && (
+                      <button
+                        type="button"
+                        onClick={() => openEditOrderModal(order)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                      >
+                        <Edit3 className="h-3.5 w-3.5 text-[var(--primary)]" />
+                        Edit Order
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -2020,6 +2256,635 @@ export const OrdersScreen: React.FC = () => {
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />
+
+      {/* Full Edit Order Modal */}
+      <ModalDialog
+        open={Boolean(editingOrder)}
+        onClose={() => setEditingOrder(null)}
+        title={`Edit Order • ${editingOrder?.orderNumber ?? ''}`}
+        subtitle="Perbarui data pelanggan/mitra, tenggat, biaya tambahan, maupun detail & harga per pasang sepatu"
+        maxWidthClass="max-w-3xl"
+      >
+        {editingOrder && (
+          <form onSubmit={(e) => void handleEditOrderSubmit(e)} className="space-y-3.5 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditOrderEntityType('CUSTOMER');
+                  setEditOrderPartnerId('');
+                }}
+                className={`min-h-[38px] rounded-xl border px-3 py-2 font-bold ${
+                  editOrderEntityType === 'CUSTOMER'
+                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+                }`}
+              >
+                Customer Retail
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditOrderEntityType('PARTNER');
+                  setEditOrderCustomerId('');
+                }}
+                className={`min-h-[38px] rounded-xl border px-3 py-2 font-bold ${
+                  editOrderEntityType === 'PARTNER'
+                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+                }`}
+              >
+                Mitra B2B
+              </button>
+            </div>
+
+            {editOrderEntityType === 'PARTNER' ? (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block font-bold">Mitra Terdaftar</label>
+                  <select
+                    value={editOrderPartnerId}
+                    onChange={(e) => {
+                      const pid = e.target.value;
+                      setEditOrderPartnerId(pid);
+                      const found = state.partners.find((p) => p.id === pid);
+                      if (found) {
+                        setEditOrderCustomerName(found.partnerName);
+                        setEditOrderCustomerPhone(found.phone ?? '');
+                      }
+                    }}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  >
+                    <option value="">-- Pilih / Ketik Manual --</option>
+                    {state.partners.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.partnerName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-bold">No. Referensi PO Mitra</label>
+                  <input
+                    type="text"
+                    value={editOrderPartnerOrderNumber}
+                    onChange={(e) => setEditOrderPartnerOrderNumber(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="mb-1 block font-bold">Customer Terdaftar (Opsional)</label>
+                <select
+                  value={editOrderCustomerId}
+                  onChange={(e) => {
+                    const cid = e.target.value;
+                    setEditOrderCustomerId(cid);
+                    const found = state.customers.find((c) => c.id === cid);
+                    if (found) {
+                      setEditOrderCustomerName(found.name);
+                      setEditOrderCustomerPhone(found.phone ?? '');
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                >
+                  <option value="">-- Ketik Manual --</option>
+                  {state.customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.phone ? `(${c.phone})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block font-bold">
+                  {editOrderEntityType === 'PARTNER' ? 'Nama Mitra *' : 'Nama Pelanggan *'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editOrderCustomerName}
+                  onChange={(e) => setEditOrderCustomerName(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">No. WhatsApp / HP</label>
+                <input
+                  type="tel"
+                  value={editOrderCustomerPhone}
+                  onChange={(e) => setEditOrderCustomerPhone(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Sumber Order</label>
+                <select
+                  value={editOrderSource}
+                  onChange={(e) => setEditOrderSource(e.target.value as OrderSource)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                >
+                  {(Object.keys(ORDER_SOURCE_LABELS) as OrderSource[]).map((src) => (
+                    <option key={src} value={src}>
+                      {ORDER_SOURCE_LABELS[src]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              <div>
+                <label className="mb-1 block font-bold">Tenggat (Hari)</label>
+                <NumericInput
+                  min={1}
+                  max={365}
+                  emptyFallback={1}
+                  value={editOrderDeadlineDays}
+                  onChange={(days) => {
+                    const safeDays = Math.max(1, Math.round(days || 1));
+                    setEditOrderDeadlineDays(days);
+                    setEditOrderDeadlineDate(formatDateInput(computeDeadlineMillisFromDays(safeDays)));
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Tanggal Target</label>
+                <input
+                  type="date"
+                  value={editOrderDeadlineDate}
+                  onChange={(e) => {
+                    setEditOrderDeadlineDate(e.target.value);
+                    setEditOrderDeadlineDays(diffDaysFromNow(parseDeadlineDateInput(e.target.value)));
+                  }}
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Express (Rp)</label>
+                <NumericInput
+                  min={0}
+                  value={editOrderExpressFeeRp}
+                  onChange={setEditOrderExpressFeeRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Antar (Rp)</label>
+                <NumericInput
+                  min={0}
+                  value={editOrderDeliveryFeeRp}
+                  onChange={setEditOrderDeliveryFeeRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-bold">Diskon (Rp)</label>
+                <NumericInput
+                  min={0}
+                  value={editOrderDiscountRp}
+                  onChange={setEditOrderDiscountRp}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-2"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-bold">Catatan Order</label>
+              <input
+                type="text"
+                value={editOrderNotes}
+                onChange={(e) => setEditOrderNotes(e.target.value)}
+                placeholder="Catatan khusus order..."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between font-bold">
+                <span>Detail Sepatu ({editOrderShoes.length} Pasang)</span>
+                <span className="font-mono-num text-[var(--primary)]">
+                  Estimasi Tagihan Baru:{' '}
+                  {formatRupiah(
+                    Math.max(
+                      0,
+                      editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+                        editOrderExpressFeeRp +
+                        editOrderDeliveryFeeRp -
+                        editOrderDiscountRp
+                    )
+                  )}
+                </span>
+              </div>
+
+              {editOrderShoes.map((s, idx) => (
+                <div
+                  key={s.id}
+                  className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono-num font-extrabold">
+                      {s.shoeCode} • {s.serviceName}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Merk *</label>
+                      <input
+                        type="text"
+                        required
+                        value={s.brand}
+                        onChange={(e) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, brand: e.target.value } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Model</label>
+                      <input
+                        type="text"
+                        value={s.model ?? ''}
+                        onChange={(e) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, model: e.target.value } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Warna</label>
+                      <input
+                        type="text"
+                        value={s.color ?? ''}
+                        onChange={(e) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, color: e.target.value } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Material</label>
+                      <input
+                        type="text"
+                        value={s.material ?? ''}
+                        onChange={(e) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, material: e.target.value } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Harga POS (Rp)</label>
+                      <NumericInput
+                        min={0}
+                        value={s.posPriceRp}
+                        onChange={(val) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, posPriceRp: val } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">HPP Bahan (Rp)</label>
+                      <NumericInput
+                        min={0}
+                        value={s.directMaterialCostRp}
+                        onChange={(val) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, directMaterialCostRp: val } : row))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Catatan Kondisi Awal</label>
+                      <input
+                        type="text"
+                        value={s.initialConditionNotes ?? ''}
+                        onChange={(e) =>
+                          setEditOrderShoes((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, initialConditionNotes: e.target.value } : row
+                            )
+                          )
+                        }
+                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
+              <button
+                type="button"
+                onClick={() => setEditingOrder(null)}
+                className="min-h-[38px] rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingOrderEdit}
+                className="min-h-[38px] rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
+              >
+                {savingOrderEdit ? 'Menyimpan...' : 'Simpan Perubahan Order'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Edit / Add / Remove Shoe Stages Modal */}
+      <ModalDialog
+        open={Boolean(stageModalShoe)}
+        onClose={() => setStageModalShoe(null)}
+        title={`Atur Tahapan Sepatu • ${stageModalShoe?.queueCode || stageModalShoe?.shoeCode || ''}`}
+        subtitle="Tambah tahap baru, ubah upah/estimasi, atur urutan, atau hapus tahap yang belum QC Approved"
+        maxWidthClass="max-w-2xl"
+      >
+        {stageModalShoe && (
+          <form onSubmit={(e) => void handleSaveShoeStages(e)} className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
+              <div>
+                <div className="font-bold">
+                  {stageModalShoe.brand} {stageModalShoe.model} ({stageDrafts.length} Tahap)
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Total Upah Tahapan:{' '}
+                  <strong className="font-mono-num text-[var(--success)]">
+                    {formatRupiah(stageDrafts.reduce((sum, s) => sum + (s.wageSnapshotRp || 0), 0))}
+                  </strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={addDraftShoeStage}
+                className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-inverted)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Tambah Tahap
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {stageDrafts.map((st, idx) => (
+                <div
+                  key={st.keyId}
+                  className={`space-y-2 rounded-xl border p-3 ${
+                    st.lockedApproved
+                      ? 'border-[var(--success)]/40 bg-[var(--success-bg)]/25'
+                      : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-inverted)]">
+                        Tahap #{idx + 1}
+                      </span>
+                      <StatusBadge
+                        label={st.lockedApproved ? 'Selesai QC · Terkunci' : ASSIGNMENT_STATUS_LABELS[st.status]}
+                        tone={st.lockedApproved ? 'success' : 'info'}
+                      />
+                    </div>
+                    {st.lockedApproved ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--success)]">
+                        <Lock className="h-3 w-3" />
+                        Upah Sudah Masuk Payroll
+                      </span>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || Boolean(stageDrafts[idx - 1]?.lockedApproved)}
+                          onClick={() => moveEditableStage(idx, -1)}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                          title="Naikkan urutan"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === stageDrafts.length - 1 || Boolean(stageDrafts[idx + 1]?.lockedApproved)}
+                          onClick={() => moveEditableStage(idx, 1)}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                          title="Turunkan urutan"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={stageDrafts.length <= 1}
+                          onClick={() => removeDraftStage(idx)}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--error)]/30 bg-[var(--surface-primary)] text-[var(--error)] disabled:opacity-35"
+                          title="Hapus tahap"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {st.lockedApproved ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold">
+                        {st.stageName} ({SERVICE_CODE_LABELS[st.serviceCode]})
+                      </span>
+                      <span className="font-mono-num font-bold text-[var(--success)]">
+                        {formatRupiah(st.wageSnapshotRp)} • {st.estimatedMinutes} mnt
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                        <div className="sm:col-span-2">
+                          <label className="mb-1 block text-[11px] font-bold">Nama Tahap</label>
+                          <input
+                            type="text"
+                            required
+                            value={st.stageName}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, stageName: e.target.value } : row))
+                              )
+                            }
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold">Upah Teknisi (Rp)</label>
+                          <NumericInput
+                            min={0}
+                            emptyFallback={0}
+                            value={st.wageSnapshotRp}
+                            onChange={(val) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, wageSnapshotRp: val } : row))
+                              )
+                            }
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold">Estimasi (Menit)</label>
+                          <NumericInput
+                            min={5}
+                            emptyFallback={15}
+                            value={st.estimatedMinutes}
+                            onChange={(val) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, estimatedMinutes: val } : row))
+                              )
+                            }
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold">Kategori Antrean Layanan</label>
+                          <select
+                            value={st.serviceCode}
+                            onChange={(e) => {
+                              const nextSc = e.target.value as ServiceCode;
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, serviceCode: nextSc, requiredSkill: nextSc } : row
+                                )
+                              );
+                            }}
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                          >
+                            {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
+                              <option key={sc} value={sc}>
+                                {SERVICE_CODE_LABELS[sc]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold">Skill Wajib Teknisi</label>
+                          <select
+                            value={st.requiredSkill}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, requiredSkill: e.target.value as ServiceCode } : row
+                                )
+                              )
+                            }
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                          >
+                            {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
+                              <option key={sc} value={sc}>
+                                {SERVICE_CODE_LABELS[sc]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-3 pt-1">
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={st.requireQc}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, requireQc: e.target.checked } : row))
+                              )
+                            }
+                          />
+                          Wajib QC
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={st.requirePhotoBefore}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, requirePhotoBefore: e.target.checked } : row
+                                )
+                              )
+                            }
+                          />
+                          Foto Before
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={st.requirePhotoProcess}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, requirePhotoProcess: e.target.checked } : row
+                                )
+                              )
+                            }
+                          />
+                          Foto Proses
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={st.requirePhotoAfter}
+                            onChange={(e) =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, requirePhotoAfter: e.target.checked } : row
+                                )
+                              )
+                            }
+                          />
+                          Foto After
+                        </label>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
+              <button
+                type="button"
+                onClick={() => setStageModalShoe(null)}
+                className="min-h-[38px] rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingShoeStages}
+                className="min-h-[38px] rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
+              >
+                {savingShoeStages ? 'Menyimpan...' : 'Simpan & Sinkronkan Tahapan'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
     </div>
   );
 };

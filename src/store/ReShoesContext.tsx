@@ -9,7 +9,6 @@ import {
   createDefaultWorkshopMembers,
   DEFAULT_INVENTORY_ITEMS,
   RESHOES_MASTER_CATALOG,
-  WORKSHOP_CLOUD_CONSTANTS,
 } from '../data/masterData';
 import {
   computeFullAnalytics,
@@ -40,6 +39,7 @@ import {
   OrderPhoto,
   OrderPhotoDocType,
   OrderStatus,
+  OrderUpdateInput,
   OtherFinancialEntry,
   OwnerFinancialTarget,
   PairInventoryUsage,
@@ -61,6 +61,7 @@ import {
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
+  ShoeStageEditItem,
   StageProgressHistory,
   SystemSettings,
   Technician,
@@ -237,13 +238,25 @@ function createInitialPersistedState(): PersistedState {
 
 function loadInitialState(): PersistedState {
   try {
+    try {
+      localStorage.removeItem('reshoes_active_member');
+    } catch {
+      // Ignore cleanup errors
+    }
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return createInitialPersistedState();
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const defaults = createInitialPersistedState();
+    const sanitizedMembers = (parsed.members?.length ? parsed.members : defaults.members).map((m) => {
+      const { pinCode: _omit, ...rest } = m;
+      void _omit;
+      return rest as WorkshopMember;
+    });
     return {
       ...defaults,
       ...parsed,
+      // Enforce PIN login every browser session; never restore activeMemberId from localStorage
+      activeMemberId: null,
       settings: { ...defaults.settings, ...(parsed.settings ?? {}) },
       ownerTarget: { ...defaults.ownerTarget, ...(parsed.ownerTarget ?? {}) },
       printerSettings: { ...defaults.printerSettings, ...(parsed.printerSettings ?? {}) },
@@ -251,7 +264,7 @@ function loadInitialState(): PersistedState {
       catalogItems: parsed.catalogItems?.length ? parsed.catalogItems : defaults.catalogItems,
       inventoryItems: parsed.inventoryItems?.length ? parsed.inventoryItems : defaults.inventoryItems,
       whatsappTemplates: parsed.whatsappTemplates?.length ? parsed.whatsappTemplates : defaults.whatsappTemplates,
-      members: parsed.members?.length ? parsed.members : defaults.members,
+      members: sanitizedMembers,
       technicians: parsed.technicians?.length ? parsed.technicians : defaults.technicians,
       customers: parsed.customers ?? [],
       partners: parsed.partners ?? [],
@@ -267,6 +280,45 @@ function loadInitialState(): PersistedState {
   } catch {
     return createInitialPersistedState();
   }
+}
+
+export interface DatabasePersistenceInfo {
+  engine: string;
+  schemaVersion: number;
+  persistentFile: boolean;
+  backupsCount: number;
+  lastBackupAt: number | null;
+  counts: {
+    orders: number;
+    shoes: number;
+    assignments: number;
+    customers: number;
+    earnings: number;
+  };
+}
+
+export interface SupabaseBackupSummary {
+  id: string;
+  workshopId: string;
+  backupLabel: string;
+  schemaVersion: number;
+  appBuildTag: string;
+  ordersCount: number;
+  shoesCount: number;
+  customersCount: number;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface SupabaseBackupStatusInfo {
+  configured: boolean;
+  maskedUrl: string | null;
+  tableName: string;
+  reachable: boolean;
+  error?: string;
+  needsTableSetup?: boolean;
+  backups: SupabaseBackupSummary[];
+  setupSql?: string;
 }
 
 export interface ActionResult {
@@ -290,17 +342,31 @@ interface ReShoesContextValue {
   lastSyncedAt: number | null;
   serverUrl: string;
   isStandaloneApp: boolean;
+  ownerInitialized: boolean;
+  isSyncing: boolean;
   setServerUrl: (url: string) => string;
   testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }>;
-  refreshFromServer: () => Promise<void>;
+  refreshFromServer: (manual?: boolean) => Promise<void>;
   toasts: ToastItem[];
   showToast: (message: string, tone?: ToastItem['tone']) => void;
   dismissToast: (id: string) => void;
 
   setAppearanceMode: (mode: AppearanceMode) => void;
 
-  loginAsMember: (memberId: string, pinAttempt?: string) => boolean;
+  setupInitialOwnerPin: (pin: string) => Promise<ActionResult>;
+  loginAsMember: (memberId: string, pinAttempt: string) => Promise<ActionResult>;
   logout: () => void;
+  setMemberPin: (targetMemberId: string, pin: string) => Promise<ActionResult>;
+  createWorkshopMember: (payload: {
+    id?: string;
+    email: string;
+    displayName: string;
+    role: AppRole;
+    slotCode: string;
+    linkedTechnicianId?: string | null;
+    pin: string;
+    active?: boolean;
+  }) => Promise<ActionResult>;
   inviteWorkshopMember: (payload: {
     email: string;
     displayName: string;
@@ -308,8 +374,8 @@ interface ReShoesContextValue {
     slotCode: string;
     linkedTechnicianId?: string | null;
     pinCode?: string;
-  }) => ActionResult;
-  toggleMemberActive: (memberId: string) => void;
+  }) => Promise<ActionResult>;
+  toggleMemberActive: (memberId: string) => Promise<ActionResult>;
   deleteInvite: (inviteId: string) => void;
   deleteMember: (memberId: string) => void;
 
@@ -371,6 +437,8 @@ interface ReShoesContextValue {
   ) => Promise<void>;
   deleteOrder: (orderId: string) => Promise<void>;
   updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void>;
+  updateOrderDetails: (orderId: string, input: OrderUpdateInput) => Promise<ActionResult>;
+  updateShoeStages: (shoeId: string, stages: ShoeStageEditItem[]) => Promise<ActionResult>;
 
   claimAssignment: (assignmentId: string, technicianId?: string) => Promise<ActionResult>;
   startAssignment: (assignmentId: string) => Promise<ActionResult>;
@@ -413,7 +481,8 @@ interface ReShoesContextValue {
     receiptImageDataUrl?: string | null;
   }) => void;
 
-  saveServiceTemplate: (template: ServiceTemplate) => void;
+  saveServiceTemplate: (template: ServiceTemplate, syncActiveRates?: boolean) => Promise<ActionResult>;
+  syncActiveRates: (reason?: string) => Promise<{ ok: boolean; updatedCount?: number; error?: string }>;
   saveCatalogItem: (item: MasterServiceItem) => void;
   deleteCatalogItem: (catalogCode: string) => void;
   saveInventoryItem: (item: InventoryItem) => void;
@@ -425,8 +494,8 @@ interface ReShoesContextValue {
     notes?: string;
   }) => void;
   deleteInventoryItem: (itemId: string) => void;
-  saveTechnician: (tech: Technician) => void;
-  updateSystemSettings: (patch: Partial<SystemSettings>) => void;
+  saveTechnician: (tech: Technician) => Promise<void>;
+  updateSystemSettings: (patch: Partial<SystemSettings>) => Promise<void>;
 
   savePrinterSettings: (settings: PrinterReceiptSettings) => void;
   saveWhatsAppTemplate: (template: WhatsAppTemplate) => void;
@@ -456,7 +525,16 @@ interface ReShoesContextValue {
   aiNarrativeState: AiNarrativeState;
   runAiFinancialAnalysis: () => Promise<void>;
 
-  loadDemoWorkshopData: () => Promise<void>;
+  getDatabasePersistenceInfo: () => Promise<{ ok: boolean; info?: DatabasePersistenceInfo; error?: string }>;
+  createDatabaseBackupCheckpoint: () => Promise<{ ok: boolean; backupFile?: string | null; info?: DatabasePersistenceInfo; error?: string }>;
+  exportDatabaseBackup: () => Promise<{ ok: boolean; backup?: unknown; error?: string }>;
+  restoreDatabaseBackup: (payload: unknown) => Promise<ActionResult>;
+  getSupabaseBackupStatus: () => Promise<{ ok: boolean; status?: SupabaseBackupStatusInfo; error?: string }>;
+  pushSupabaseBackup: (label?: string) => Promise<{ ok: boolean; backup?: SupabaseBackupSummary; status?: SupabaseBackupStatusInfo; error?: string; needsTableSetup?: boolean }>;
+  restoreFromSupabaseBackup: (backupId: string) => Promise<ActionResult>;
+
+  loadDemoWorkshopData: (forceOverwrite?: boolean) => Promise<void>;
+  loadFullMonthSimulationData: (forceOverwrite?: boolean, days?: number) => Promise<ActionResult>;
   clearAllOperationalData: () => Promise<void>;
 }
 
@@ -476,6 +554,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [ownerCustomEndMillis, setOwnerCustomEndMillis] = useState<number | null>(null);
   const [aiNarrativeState, setAiNarrativeState] = useState<AiNarrativeState>({ status: 'idle' });
   const [serverUrl, setServerUrlState] = useState<string>(() => loadInitialServerUrl());
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [ownerInitialized, setOwnerInitialized] = useState<boolean>(false);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const isStandaloneApp = useMemo(() => detectStandaloneShell(), []);
 
   const stateRef = useRef(state);
@@ -487,6 +568,26 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => {
     serverUrlRef.current = serverUrl;
   }, [serverUrl]);
+
+  const authTokenRef = useRef<string | null>(authToken);
+  useEffect(() => {
+    authTokenRef.current = authToken;
+  }, [authToken]);
+
+  const lastLocalMutationAtRef = useRef<number>(0);
+  const lastFocusSyncAtRef = useRef<number>(0);
+
+  const showToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
+    const id = generateId('toast');
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const buildApiUrl = useCallback((path: string) => {
     const base = normalizeServerBaseUrl(serverUrlRef.current);
@@ -500,6 +601,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${protocol}//${window.location.host}/ws`;
+  }, []);
+
+  const clearSessionState = useCallback(() => {
+    authTokenRef.current = null;
+    setAuthToken(null);
+    setState((prev) => ({ ...prev, activeMemberId: null }));
+    setAiNarrativeState({ status: 'idle' });
+    setCurrentScreen('dashboard');
   }, []);
 
   const applyServerSnapshot = useCallback((snapshot: Partial<PersistedState> & { serverTimestamp?: number }) => {
@@ -547,7 +656,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
   }, []);
 
-  const refreshFromServer = useCallback(async () => {
+  const fetchPublicAccounts = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setConnectionStatus('offline');
       return;
@@ -557,20 +666,80 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
     try {
-      const res = await fetch(buildApiUrl('/api/state'));
+      const res = await fetch(buildApiUrl('/api/auth/accounts'));
       if (!res.ok) throw new Error('HTTP error');
-      const data = (await res.json()) as { snapshot?: Partial<PersistedState> & { serverTimestamp?: number } };
-      if (data.snapshot) {
-        applyServerSnapshot(data.snapshot);
-        setConnectionStatus('online');
+      const data = (await res.json()) as { accounts?: WorkshopMember[]; ownerInitialized?: boolean };
+      if (Array.isArray(data.accounts)) {
+        setState((prev) => ({ ...prev, members: data.accounts! }));
       }
+      if (typeof data.ownerInitialized === 'boolean') {
+        setOwnerInitialized(data.ownerInitialized);
+      }
+      setConnectionStatus('online');
     } catch {
       setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
     }
-  }, [applyServerSnapshot, buildApiUrl, isStandaloneApp]);
+  }, [buildApiUrl, isStandaloneApp]);
 
-  // Initial HTTP fetch + single managed WebSocket subscription with clean reconnect
+  const refreshFromServer = useCallback(
+    async (manual = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setConnectionStatus('offline');
+        if (manual) showToast('Perangkat sedang offline.', 'warning');
+        return;
+      }
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
+        setConnectionStatus('offline');
+        if (manual) showToast('URL server workshop belum diatur.', 'warning');
+        return;
+      }
+      setIsSyncing(true);
+      try {
+        const token = authTokenRef.current;
+        if (!token) {
+          await fetchPublicAccounts();
+          if (manual) showToast('Daftar akun workshop disinkronkan.', 'success');
+          return;
+        }
+        const res = await fetch(buildApiUrl('/api/state'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          clearSessionState();
+          await fetchPublicAccounts();
+          if (manual) showToast('Sesi login berakhir. Silakan masuk ulang dengan PIN.', 'warning');
+          return;
+        }
+        if (!res.ok) throw new Error('HTTP error');
+        const data = (await res.json()) as { snapshot?: Partial<PersistedState> & { serverTimestamp?: number } };
+        if (data.snapshot) {
+          applyServerSnapshot(data.snapshot);
+          setConnectionStatus('online');
+          if (manual) showToast('Data workshop tersinkron dengan server.', 'success');
+        }
+      } catch {
+        setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
+        if (manual) showToast('Gagal menghubungi server untuk sinkronisasi.', 'error');
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast]
+  );
+
+  // Initial public account fetch when logged out or serverUrl changes
   useEffect(() => {
+    const t = setTimeout(() => {
+      void fetchPublicAccounts();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [fetchPublicAccounts, serverUrl]);
+
+  // Authenticated WebSocket subscription + reconnect + focus resync
+  useEffect(() => {
+    if (!authToken) {
+      return;
+    }
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let unmounted = false;
@@ -586,7 +755,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setConnectionStatus('offline');
         return;
       }
-      const url = buildWsUrl();
+      const url = `${buildWsUrl()}?token=${encodeURIComponent(authToken)}`;
 
       try {
         ws = new WebSocket(url);
@@ -598,17 +767,37 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           try {
             const msg = JSON.parse(String(evt.data)) as {
               type?: string;
+              event?: string;
               snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
             };
             if (msg.type === 'state:sync' && msg.snapshot) {
               applyServerSnapshot(msg.snapshot);
+              const isRecentLocal = Date.now() - lastLocalMutationAtRef.current < 800;
+              if (!isRecentLocal && msg.event && msg.event !== 'ws:connected') {
+                const remoteLabels: Record<string, string> = {
+                  'order:updated': 'Perubahan data order disinkronkan real-time.',
+                  'shoe:stages_updated': 'Pembaruan tahapan sepatu disinkronkan real-time.',
+                  'template:saved': 'Pembaruan template & tarif tahapan disinkronkan.',
+                  'rates:synced': 'Tarif upah teknisi pada antrean aktif disinkronkan.',
+                  'member:pin_updated': 'Pembaruan PIN akun disinkronkan.',
+                  'database:restored': 'Pemulihan database Owner disinkronkan.',
+                };
+                const label = remoteLabels[msg.event];
+                if (label) {
+                  showToast(label, 'info');
+                }
+              }
             }
           } catch {
             // Ignore malformed message
           }
         };
-        ws.onclose = () => {
+        ws.onclose = (ev) => {
           if (unmounted) return;
+          if (ev.code === 1008) {
+            clearSessionState();
+            return;
+          }
           setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
           reconnectTimer = setTimeout(() => {
             retryDelayMs = Math.min(6000, retryDelayMs + 1000);
@@ -624,12 +813,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     const initialTimer = setTimeout(() => {
-      void refreshFromServer();
+      void refreshFromServer(false);
       connectWs();
     }, 0);
 
     const handleOnline = () => {
-      void refreshFromServer();
+      void refreshFromServer(false);
       if (!ws || ws.readyState === WebSocket.CLOSED) {
         connectWs();
       }
@@ -637,9 +826,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const handleOffline = () => {
       setConnectionStatus('offline');
     };
+    const handleFocus = () => {
+      if (Date.now() - lastFocusSyncAtRef.current > 4000) {
+        lastFocusSyncAtRef.current = Date.now();
+        void refreshFromServer(false);
+      }
+    };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleFocus);
 
     return () => {
       unmounted = true;
@@ -647,13 +843,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (reconnectTimer) clearTimeout(reconnectTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleFocus);
       ws?.close();
     };
-  }, [applyServerSnapshot, buildWsUrl, isStandaloneApp, refreshFromServer, serverUrl]);
+  }, [applyServerSnapshot, authToken, buildWsUrl, clearSessionState, isStandaloneApp, refreshFromServer, serverUrl, showToast]);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const sanitizedForCache: PersistedState = {
+        ...state,
+        activeMemberId: null,
+        members: state.members.map((m) => {
+          const { pinCode: _omit, ...rest } = m;
+          void _omit;
+          return rest as WorkshopMember;
+        }),
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedForCache));
     } catch {
       // Ignore quota errors
     }
@@ -680,18 +886,6 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     mq.addEventListener('change', handler);
     return () => mq.removeEventListener('change', handler);
   }, [state.appearanceMode]);
-
-  const showToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
-    const id = generateId('toast');
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
-  }, []);
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
 
   const activeMember = useMemo(
     () => state.members.find((m) => m.id === state.activeMemberId && m.active) ?? null,
@@ -885,7 +1079,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const apiRequest = useCallback(
     async <T,>(
       url: string,
-      options?: { method?: string; body?: unknown; actorOverrideId?: string }
+      options?: { method?: string; body?: unknown }
     ): Promise<{ ok: boolean; data?: T; error?: string }> => {
       if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
         return {
@@ -899,17 +1093,29 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           error: 'Koneksi internet terputus. Perubahan antrean produksi membutuhkan konfirmasi server agar aturan FIFO tetap aman.',
         };
       }
-      const actorId = options?.actorOverrideId ?? stateRef.current.activeMemberId ?? '';
+      const token = authTokenRef.current;
+      if (!token) {
+        return {
+          ok: false,
+          error: 'Sesi login belum aktif. Silakan masuk terlebih dahulu menggunakan PIN akun Anda.',
+        };
+      }
+      lastLocalMutationAtRef.current = Date.now();
       try {
         const res = await fetch(buildApiUrl(url), {
           method: options?.method ?? 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-actor-id': actorId,
+            Authorization: `Bearer ${token}`,
           },
           body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
         });
         const json = (await res.json()) as T & { error?: string; snapshot?: Partial<PersistedState> & { serverTimestamp?: number } };
+        if (res.status === 401) {
+          clearSessionState();
+          void fetchPublicAccounts();
+          return { ok: false, error: json.error || 'Sesi login berakhir. Silakan login ulang dengan PIN.' };
+        }
         if (!res.ok) {
           return { ok: false, error: json.error || `Gagal memproses permintaan (HTTP ${res.status}).` };
         }
@@ -926,50 +1132,50 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       }
     },
-    [applyServerSnapshot, buildApiUrl, isStandaloneApp]
+    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp]
   );
 
   const syncKvPatchToServer = useCallback(
-    (
+    async (
       patch: Partial<PersistedState>,
-      auditEntry?: { action: string; entityType: string; entityId: string; details: string },
-      actorOverrideId?: string
-    ) => {
+      auditEntry?: { action: string; entityType: string; entityId: string; details: string }
+    ): Promise<void> => {
       if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) return;
-      const actorId = actorOverrideId ?? stateRef.current.activeMemberId;
-      if (!actorId) return;
+      const token = authTokenRef.current;
+      if (!token) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      fetch(buildApiUrl('/api/state/sync'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-actor-id': actorId,
-        },
-        body: JSON.stringify({ patch, auditEntry }),
-      })
-        .then(async (r) => {
-          const data = (await r.json()) as {
-            snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
-            error?: string;
-          };
-          if (!r.ok) {
-            throw new Error(data.error || `Gagal menyimpan perubahan (HTTP ${r.status}).`);
-          }
-          if (data.snapshot) {
-            applyServerSnapshot(data.snapshot);
-            setConnectionStatus('online');
-          }
-        })
-        .catch((err) => {
-          if (err instanceof Error && err.message) {
-            // Keep UI responsive; toast only when server explicitly returned an error
-            if (err.message.startsWith('Gagal')) {
-              setToasts((prev) => [...prev.slice(-3), { id: generateId('toast'), message: err.message, tone: 'error' }]);
-            }
-          }
+      lastLocalMutationAtRef.current = Date.now();
+      try {
+        const r = await fetch(buildApiUrl('/api/state/sync'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ patch, auditEntry }),
         });
+        const data = (await r.json()) as {
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          error?: string;
+        };
+        if (r.status === 401) {
+          clearSessionState();
+          return;
+        }
+        if (!r.ok) {
+          throw new Error(data.error || `Gagal menyimpan perubahan (HTTP ${r.status}).`);
+        }
+        if (data.snapshot) {
+          applyServerSnapshot(data.snapshot);
+          setConnectionStatus('online');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message && err.message.startsWith('Gagal')) {
+          setToasts((prev) => [...prev.slice(-3), { id: generateId('toast'), message: err.message, tone: 'error' }]);
+        }
+      }
     },
-    [applyServerSnapshot, buildApiUrl, isStandaloneApp]
+    [applyServerSnapshot, buildApiUrl, clearSessionState, isStandaloneApp]
   );
 
   const makeAudit = useCallback(
@@ -994,125 +1200,183 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setState((prev) => ({ ...prev, appearanceMode: mode }));
   }, []);
 
-  const loginAsMember = useCallback(
-    (memberId: string, pinAttempt?: string) => {
-      const target = stateRef.current.members.find((m) => m.id === memberId);
-      if (!target || !target.active) {
-        showToast('Akun workshop tidak aktif atau tidak ditemukan.', 'error');
-        return false;
+  const setupInitialOwnerPin = useCallback(
+    async (pin: string): Promise<ActionResult> => {
+      const cleanedPin = pin.trim();
+      if (!/^\d{4,8}$/.test(cleanedPin)) {
+        const err = 'PIN Owner wajib 4 sampai 8 digit angka.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
       }
-      if (pinAttempt !== undefined && pinAttempt.trim() !== '' && pinAttempt.trim() !== target.pinCode) {
-        showToast('PIN 6-digit tidak cocok.', 'error');
-        return false;
-      }
-      setState((prev) => {
-        const nextAudit = makeAudit(
-          { ...prev, activeMemberId: target.id },
-          'LOGIN',
-          'WorkshopMember',
-          target.id,
-          `Masuk sebagai ${target.displayName} (${target.role})`
-        );
-        return {
-          ...prev,
-          activeMemberId: target.id,
-          auditLogs: [nextAudit, ...prev.auditLogs],
+      try {
+        const res = await fetch(buildApiUrl('/api/auth/setup-owner-pin'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: cleanedPin }),
+        });
+        const json = (await res.json()) as {
+          token?: string;
+          member?: WorkshopMember;
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          error?: string;
         };
-      });
-      setCurrentScreen(target.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
-      showToast(`Selamat datang, ${target.displayName}`, 'success');
-      syncKvPatchToServer(
-        {},
-        {
-          action: 'LOGIN',
-          entityType: 'WorkshopMember',
-          entityId: target.id,
-          details: `Masuk sebagai ${target.displayName} (${target.role})`,
-        },
-        target.id
-      );
-      return true;
+        if (!res.ok || !json.token || !json.member) {
+          const err = json.error || 'Gagal mengaktifkan PIN Owner.';
+          showToast(err, 'error');
+          return { ok: false, error: err };
+        }
+        authTokenRef.current = json.token;
+        setAuthToken(json.token);
+        setOwnerInitialized(true);
+        if (json.snapshot) {
+          applyServerSnapshot(json.snapshot);
+        }
+        setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+        setCurrentScreen('dashboard');
+        setConnectionStatus('online');
+        showToast(`PIN Owner diaktifkan. Selamat datang, ${json.member.displayName}`, 'success');
+        return { ok: true };
+      } catch {
+        const err = 'Gagal terhubung ke server untuk aktivasi PIN Owner.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
     },
-    [showToast, makeAudit, syncKvPatchToServer]
+    [applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const loginAsMember = useCallback(
+    async (memberId: string, pinAttempt: string): Promise<ActionResult> => {
+      const cleanedPin = (pinAttempt ?? '').trim();
+      if (!cleanedPin) {
+        const err = 'PIN wajib diisi untuk masuk.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      try {
+        const res = await fetch(buildApiUrl('/api/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ memberId, pin: cleanedPin }),
+        });
+        const json = (await res.json()) as {
+          token?: string;
+          member?: WorkshopMember;
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          error?: string;
+        };
+        if (!res.ok || !json.token || !json.member) {
+          const err = json.error || 'PIN tidak valid atau akun tidak aktif.';
+          showToast(err, 'error');
+          return { ok: false, error: err };
+        }
+        authTokenRef.current = json.token;
+        setAuthToken(json.token);
+        if (json.snapshot) {
+          applyServerSnapshot(json.snapshot);
+        }
+        setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+        setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+        setConnectionStatus('online');
+        showToast(`Selamat datang, ${json.member.displayName}`, 'success');
+        return { ok: true };
+      } catch {
+        const err = 'Gagal menghubungi server autentikasi workshop.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+    },
+    [applyServerSnapshot, buildApiUrl, showToast]
   );
 
   const logout = useCallback(() => {
-    setState((prev) => ({ ...prev, activeMemberId: null }));
-    setCurrentScreen('dashboard');
-  }, []);
+    const token = authTokenRef.current;
+    if (token) {
+      void fetch(buildApiUrl('/api/auth/logout'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => undefined);
+    }
+    clearSessionState();
+    void fetchPublicAccounts();
+  }, [buildApiUrl, clearSessionState, fetchPublicAccounts]);
 
-  const inviteWorkshopMember = useCallback<ReShoesContextValue['inviteWorkshopMember']>(
-    (payload) => {
-      const activeCount = state.members.filter((m) => m.active).length;
-      if (activeCount >= WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS) {
-        return {
-          ok: false,
-          error: `Batas maksimal ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} akun workshop aktif telah tercapai.`,
-        };
+  const setMemberPin = useCallback(
+    async (targetMemberId: string, pin: string): Promise<ActionResult> => {
+      const cleaned = pin.trim();
+      if (!/^\d{4,8}$/.test(cleaned)) {
+        const err = 'PIN wajib 4 sampai 8 digit angka.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
       }
-      const now = Date.now();
-      const id = generateId('mem');
-      const newMember: WorkshopMember = {
-        id,
-        uid: id,
-        email: payload.email.trim().toLowerCase(),
-        displayName: payload.displayName.trim(),
-        role: payload.role,
-        slotCode: payload.slotCode.trim().toUpperCase(),
-        linkedTechnicianId: payload.linkedTechnicianId ?? null,
-        pinCode: payload.pinCode?.trim() || '123456',
-        active: true,
-        createdAt: now,
-        updatedAt: now,
-      };
-      const invite: WorkshopInvite = {
-        id: generateId('inv'),
-        email: newMember.email,
-        displayName: newMember.displayName,
-        role: newMember.role,
-        slotCode: newMember.slotCode,
-        linkedTechnicianId: newMember.linkedTechnicianId,
-        active: true,
-        claimedByUid: id,
-        createdByUid: activeMember?.id ?? 'acc_owner',
-        createdAt: now,
-      };
-      const nextMembers = [...state.members, newMember];
-      const nextInvites = [invite, ...state.invites];
-      setState((prev) => ({
-        ...prev,
-        members: nextMembers,
-        invites: nextInvites,
-        auditLogs: [
-          makeAudit(prev, 'INVITE_MEMBER', 'WorkshopMember', id, `Tambah akun ${newMember.displayName} (${newMember.slotCode})`),
-          ...prev.auditLogs,
-        ],
-      }));
-      syncKvPatchToServer(
-        { members: nextMembers, invites: nextInvites },
-        {
-          action: 'INVITE_MEMBER',
-          entityType: 'WorkshopMember',
-          entityId: id,
-          details: `Tambah akun ${newMember.displayName} (${newMember.slotCode})`,
-        }
-      );
-      showToast(`Akun ${newMember.displayName} berhasil ditambahkan.`, 'success');
+      const res = await apiRequest('/api/members/' + encodeURIComponent(targetMemberId) + '/pin', {
+        method: 'PATCH',
+        body: { pin: cleaned },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui PIN akun.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('PIN akun berhasil diperbarui oleh Owner.', 'success');
       return { ok: true };
     },
-    [state.members, state.invites, activeMember, makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
+  );
+
+  const createWorkshopMember = useCallback<ReShoesContextValue['createWorkshopMember']>(
+    async (payload) => {
+      const res = await apiRequest('/api/members', {
+        method: 'POST',
+        body: payload,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan akun workshop.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Akun ${payload.displayName} berhasil disimpan dengan PIN terenkripsi.`, 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const inviteWorkshopMember = useCallback<ReShoesContextValue['inviteWorkshopMember']>(
+    async (payload) => {
+      return createWorkshopMember({
+        email: payload.email,
+        displayName: payload.displayName,
+        role: payload.role,
+        slotCode: payload.slotCode,
+        linkedTechnicianId: payload.linkedTechnicianId ?? null,
+        pin: payload.pinCode ?? '',
+      });
+    },
+    [createWorkshopMember]
   );
 
   const toggleMemberActive = useCallback(
-    (memberId: string) => {
-      const now = Date.now();
-      const nextMembers = stateRef.current.members.map((m) =>
-        m.id === memberId ? { ...m, active: !m.active, updatedAt: now } : m
-      );
-      setState((prev) => ({ ...prev, members: nextMembers }));
-      syncKvPatchToServer({ members: nextMembers });
+    async (memberId: string): Promise<ActionResult> => {
+      const target = stateRef.current.members.find((m) => m.id === memberId);
+      if (!target) return { ok: false, error: 'Akun tidak ditemukan.' };
+      const res = await apiRequest('/api/members', {
+        method: 'POST',
+        body: {
+          id: target.id,
+          email: target.email,
+          displayName: target.displayName,
+          role: target.role,
+          slotCode: target.slotCode,
+          linkedTechnicianId: target.linkedTechnicianId ?? null,
+          active: !target.active,
+        },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengubah status aktif akun.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Status akun ${target.displayName} diperbarui.`, 'success');
+      return { ok: true };
     },
-    [syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const deleteInvite = useCallback(
@@ -1409,6 +1673,38 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!res.ok) {
         showToast(res.error || 'Gagal memperbarui status order.', 'error');
       }
+    },
+    [apiRequest, showToast]
+  );
+
+  const updateOrderDetails = useCallback<ReShoesContextValue['updateOrderDetails']>(
+    async (orderId, input) => {
+      const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId), {
+        method: 'PATCH',
+        body: input,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui detail order.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Data order berhasil diperbarui & disinkronkan.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const updateShoeStages = useCallback<ReShoesContextValue['updateShoeStages']>(
+    async (shoeId, stages) => {
+      const res = await apiRequest('/api/shoes/' + encodeURIComponent(shoeId) + '/stages', {
+        method: 'PUT',
+        body: { stages },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui tahapan sepatu.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Tahapan produksi sepatu diperbarui & antrean FIFO disesuaikan.', 'success');
+      return { ok: true };
     },
     [apiRequest, showToast]
   );
@@ -1717,38 +2013,47 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiRequest, showToast]
   );
 
-  const saveServiceTemplate = useCallback(
-    (template: ServiceTemplate) => {
-      const now = Date.now();
-      const exists = stateRef.current.templates.some((t) => t.id === template.id);
-      const nextTpl: ServiceTemplate = {
-        ...template,
-        version: exists ? template.version + 1 : template.version,
-        updatedAt: now,
-      };
-      const nextTemplates = exists
-        ? stateRef.current.templates.map((t) => (t.id === template.id ? nextTpl : t))
-        : [...stateRef.current.templates, nextTpl];
-      setState((prev) => ({
-        ...prev,
-        templates: nextTemplates,
-        auditLogs: [
-          makeAudit(prev, 'SAVE_TEMPLATE', 'ServiceTemplate', template.id, `Simpan template ${template.name}`),
-          ...prev.auditLogs,
-        ],
-      }));
-      syncKvPatchToServer(
-        { templates: nextTemplates },
-        {
-          action: 'SAVE_TEMPLATE',
-          entityType: 'ServiceTemplate',
-          entityId: template.id,
-          details: `Simpan template ${template.name}`,
-        }
+  const saveServiceTemplate = useCallback<ReShoesContextValue['saveServiceTemplate']>(
+    async (template, syncActiveRates = true) => {
+      const res = await apiRequest('/api/templates/save', {
+        method: 'POST',
+        body: { template, syncActiveRates },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan template layanan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        syncActiveRates
+          ? `Template ${template.name} disimpan & tarif tugas aktif disinkronkan.`
+          : `Template layanan ${template.name} disimpan.`,
+        'success'
       );
-      showToast(`Template layanan ${template.name} disimpan.`, 'success');
+      return { ok: true };
     },
-    [makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
+  );
+
+  const syncActiveRates = useCallback<ReShoesContextValue['syncActiveRates']>(
+    async (reason) => {
+      const res = await apiRequest<{ updatedCount?: number }>('/api/rates/sync-active', {
+        method: 'POST',
+        body: { reason },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyinkronkan tarif ke antrean aktif.', 'error');
+        return { ok: false, error: res.error };
+      }
+      const updatedCount = res.data?.updatedCount ?? 0;
+      showToast(
+        updatedCount > 0
+          ? `${updatedCount} tugas aktif diperbarui mengikuti tarif tahapan & kebijakan upah terbaru.`
+          : 'Semua tarif tugas aktif sudah sesuai dengan konfigurasi terbaru.',
+        'success'
+      );
+      return { ok: true, updatedCount };
+    },
+    [apiRequest, showToast]
   );
 
   const saveCatalogItem = useCallback(
@@ -1885,7 +2190,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const saveTechnician = useCallback(
-    (tech: Technician) => {
+    async (tech: Technician) => {
       const now = Date.now();
       const exists = stateRef.current.technicians.some((t) => t.id === tech.id);
       const nextTech = { ...tech, updatedAt: now };
@@ -1900,7 +2205,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ...prev.auditLogs,
         ],
       }));
-      syncKvPatchToServer(
+      await syncKvPatchToServer(
         { technicians: nextTechnicians },
         {
           action: 'SAVE_TECHNICIAN',
@@ -1915,10 +2220,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const updateSystemSettings = useCallback(
-    (patch: Partial<SystemSettings>) => {
+    async (patch: Partial<SystemSettings>) => {
       const nextSettings = { ...stateRef.current.settings, ...patch, updatedAt: Date.now() };
       setState((prev) => ({ ...prev, settings: nextSettings }));
-      syncKvPatchToServer(
+      await syncKvPatchToServer(
         { settings: nextSettings },
         {
           action: 'UPDATE_SETTINGS',
@@ -2308,12 +2613,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [ownerAnalytics, activeMember, makeAudit, showToast, syncKvPatchToServer]);
 
   const runAiFinancialAnalysis = useCallback(async () => {
+    const token = authTokenRef.current;
+    if (!token) {
+      setAiNarrativeState({ status: 'error', message: 'Sesi Owner belum aktif.' });
+      return;
+    }
     setAiNarrativeState({ status: 'loading' });
     try {
       const payload = buildAiPromptSummary(ownerAnalytics);
       const res = await fetch(buildApiUrl('/api/owner/ai-analysis'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ payload }),
       });
       const json = (await res.json()) as { text?: string; error?: string };
@@ -2333,18 +2646,151 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [buildApiUrl, ownerAnalytics]);
 
-  const loadDemoWorkshopData = useCallback(async () => {
-    const fallbackOwnerId =
-      stateRef.current.activeMemberId ??
-      stateRef.current.members.find((m) => m.role === 'OWNER' && m.active)?.id ??
-      'acc_owner';
-    const res = await apiRequest('/api/demo/load', { method: 'POST', actorOverrideId: fallbackOwnerId });
-    if (!res.ok) {
-      showToast(res.error || 'Gagal memuat simulasi antrean workshop.', 'error');
-      return;
+  const getDatabasePersistenceInfo = useCallback<ReShoesContextValue['getDatabasePersistenceInfo']>(async () => {
+    const res = await apiRequest<DatabasePersistenceInfo>('/api/backup/status', { method: 'GET' });
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error };
     }
-    showToast('Skenario produksi FIFO berhasil dimuat (3 order, 5 WO, antrean aktif).', 'success');
+    return { ok: true, info: res.data };
+  }, [apiRequest]);
+
+  const createDatabaseBackupCheckpoint = useCallback<ReShoesContextValue['createDatabaseBackupCheckpoint']>(async () => {
+    const res = await apiRequest<{ backupFile?: string | null; info?: DatabasePersistenceInfo }>('/api/backup/create', {
+      method: 'POST',
+    });
+    if (!res.ok || !res.data) {
+      showToast(res.error || 'Gagal membuat checkpoint backup database.', 'error');
+      return { ok: false, error: res.error };
+    }
+    showToast('Backup pengaman database (.db) berhasil disimpan di server.', 'success');
+    return { ok: true, backupFile: res.data.backupFile, info: res.data.info };
   }, [apiRequest, showToast]);
+
+  const exportDatabaseBackup = useCallback<ReShoesContextValue['exportDatabaseBackup']>(async () => {
+    const res = await apiRequest<unknown>('/api/backup/export', { method: 'GET' });
+    if (!res.ok || !res.data) {
+      showToast(res.error || 'Gagal mengekspor backup database.', 'error');
+      return { ok: false, error: res.error };
+    }
+    showToast('Backup penuh database siap diunduh.', 'success');
+    return { ok: true, backup: res.data };
+  }, [apiRequest, showToast]);
+
+  const restoreDatabaseBackup = useCallback<ReShoesContextValue['restoreDatabaseBackup']>(
+    async (payload) => {
+      const res = await apiRequest('/api/backup/restore', {
+        method: 'POST',
+        body: payload,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memulihkan backup database.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Database berhasil dipulihkan dari file backup.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const getSupabaseBackupStatus = useCallback<ReShoesContextValue['getSupabaseBackupStatus']>(async () => {
+    const res = await apiRequest<SupabaseBackupStatusInfo>('/api/backup/supabase/status', { method: 'GET' });
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error };
+    }
+    return { ok: true, status: res.data };
+  }, [apiRequest]);
+
+  const pushSupabaseBackup = useCallback<ReShoesContextValue['pushSupabaseBackup']>(
+    async (label = 'pre_update') => {
+      const res = await apiRequest<{ backup: SupabaseBackupSummary; status?: SupabaseBackupStatusInfo }>(
+        '/api/backup/supabase/push',
+        {
+          method: 'POST',
+          body: { label },
+        }
+      );
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal mencadangkan database ke Supabase.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        `Backup Supabase tersimpan (${res.data.backup.ordersCount} order, ${res.data.backup.shoesCount} sepatu).`,
+        'success'
+      );
+      return { ok: true, backup: res.data.backup, status: res.data.status };
+    },
+    [apiRequest, showToast]
+  );
+
+  const restoreFromSupabaseBackup = useCallback<ReShoesContextValue['restoreFromSupabaseBackup']>(
+    async (backupId) => {
+      const res = await apiRequest<{ summary?: SupabaseBackupSummary }>('/api/backup/supabase/restore', {
+        method: 'POST',
+        body: { backupId },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memulihkan database dari Supabase.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        res.data?.summary
+          ? `Data dipulihkan dari Supabase (${res.data.summary.ordersCount} order, ${res.data.summary.shoesCount} sepatu).`
+          : 'Database berhasil dipulihkan dari Supabase.',
+        'success'
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const loadDemoWorkshopData = useCallback(
+    async (forceOverwrite?: boolean) => {
+      const force = typeof forceOverwrite === 'boolean' ? forceOverwrite : false;
+      const res = await apiRequest('/api/demo/load', {
+        method: 'POST',
+        body: { forceOverwrite: force },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memuat simulasi antrean workshop.', 'error');
+        return;
+      }
+      showToast('Skenario produksi FIFO berhasil dimuat (3 order, 5 WO, antrean aktif).', 'success');
+    },
+    [apiRequest, showToast]
+  );
+
+  const loadFullMonthSimulationData = useCallback(
+    async (forceOverwrite?: boolean, days = 30): Promise<ActionResult> => {
+      const force = typeof forceOverwrite === 'boolean' ? forceOverwrite : false;
+      const res = await apiRequest<{
+        summary?: {
+          daysSpan: number;
+          ordersCount: number;
+          shoesCount: number;
+          completedShoesCount: number;
+          activeQueueCount: number;
+          earningsCount: number;
+          opexCount: number;
+        };
+      }>('/api/demo/load-month', {
+        method: 'POST',
+        body: { forceOverwrite: force, days },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memuat simulasi data 1 bulan penuh.', 'error');
+        return { ok: false, error: res.error };
+      }
+      const sum = res.data?.summary;
+      showToast(
+        sum
+          ? `Simulasi ${sum.daysSpan} hari dimuat: ${sum.ordersCount} order (${sum.shoesCount} pasang, ${sum.completedShoesCount} selesai, ${sum.activeQueueCount} antrean aktif, ${sum.opexCount} OPEX).`
+          : 'Simulasi data dummy 1 bulan penuh berhasil dimuat.',
+        'success'
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
 
   const clearAllOperationalData = useCallback(async () => {
     const res = await apiRequest('/api/demo/clear', { method: 'POST' });
@@ -2353,7 +2799,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
     setAiNarrativeState({ status: 'idle' });
-    showToast('Semua data operasional telah dibersihkan ke kondisi awal.', 'info');
+    showToast('Semua data operasional telah dibersihkan (backup pengaman tersimpan otomatis).', 'info');
   }, [apiRequest, showToast]);
 
   const value: ReShoesContextValue = {
@@ -2372,6 +2818,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     lastSyncedAt,
     serverUrl,
     isStandaloneApp,
+    ownerInitialized,
+    isSyncing,
     setServerUrl,
     testServerConnection,
     refreshFromServer,
@@ -2379,8 +2827,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast,
     dismissToast,
     setAppearanceMode,
+    setupInitialOwnerPin,
     loginAsMember,
     logout,
+    setMemberPin,
+    createWorkshopMember,
     inviteWorkshopMember,
     toggleMemberActive,
     deleteInvite,
@@ -2402,6 +2853,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     addPhotosToOrder,
     deleteOrder,
     updateOrderStatus,
+    updateOrderDetails,
+    updateShoeStages,
     claimAssignment,
     startAssignment,
     uploadWorkPhoto,
@@ -2419,6 +2872,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     addFinancialAdjustment,
     recordPayrollPayment,
     saveServiceTemplate,
+    syncActiveRates,
     saveCatalogItem,
     deleteCatalogItem,
     saveInventoryItem,
@@ -2451,7 +2905,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     lockFinancialSnapshot,
     aiNarrativeState,
     runAiFinancialAnalysis,
+    getDatabasePersistenceInfo,
+    createDatabaseBackupCheckpoint,
+    exportDatabaseBackup,
+    restoreDatabaseBackup,
+    getSupabaseBackupStatus,
+    pushSupabaseBackup,
+    restoreFromSupabaseBackup,
     loadDemoWorkshopData,
+    loadFullMonthSimulationData,
     clearAllOperationalData,
   };
 

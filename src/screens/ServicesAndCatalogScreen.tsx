@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Edit3, Layers, Package, Plus, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Edit3, Layers, Package, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import {
   FilterChipRow,
   ModalDialog,
@@ -23,7 +23,7 @@ import {
 import { formatRupiah, sanitizeCode } from '../utils/formatters';
 
 export const ServicesAndCatalogScreen: React.FC = () => {
-  const { state, isManager, saveCatalogItem, deleteCatalogItem, saveServiceTemplate, showToast } = useReShoes();
+  const { state, isManager, saveCatalogItem, deleteCatalogItem, saveServiceTemplate, syncActiveRates, showToast } = useReShoes();
   const [tab, setTab] = useState<'CATALOG' | 'TEMPLATES'>('CATALOG');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
 
@@ -33,6 +33,9 @@ export const ServicesAndCatalogScreen: React.FC = () => {
 
   // Template Modal
   const [editingTpl, setEditingTpl] = useState<ServiceTemplate | null>(null);
+  const [syncActiveRatesFlag, setSyncActiveRatesFlag] = useState(true);
+  const [savingTpl, setSavingTpl] = useState(false);
+  const [syncingAllRates, setSyncingAllRates] = useState(false);
 
   const filteredCatalog = useMemo(() => {
     if (groupFilter === 'ALL') return state.catalogItems;
@@ -74,11 +77,22 @@ export const ServicesAndCatalogScreen: React.FC = () => {
     setEditingItem(null);
   };
 
-  const handleSaveTemplate = (e: React.FormEvent) => {
+  const handleSaveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTpl) return;
-    saveServiceTemplate(editingTpl);
-    setEditingTpl(null);
+    if (!editingTpl || savingTpl) return;
+    if (editingTpl.stageConfigs.length === 0 || !editingTpl.stageConfigs.some((s) => s.active)) {
+      showToast('Template wajib memiliki minimal 1 tahapan aktif.', 'warning');
+      return;
+    }
+    setSavingTpl(true);
+    try {
+      const res = await saveServiceTemplate(editingTpl, syncActiveRatesFlag);
+      if (res.ok) {
+        setEditingTpl(null);
+      }
+    } finally {
+      setSavingTpl(false);
+    }
   };
 
   const updateStage = (idx: number, patch: Partial<ServiceStageConfig>) => {
@@ -89,21 +103,90 @@ export const ServicesAndCatalogScreen: React.FC = () => {
     });
   };
 
+  const addTemplateStage = () => {
+    if (!editingTpl) return;
+    const nextIdx = editingTpl.stageConfigs.length + 1;
+    const baseCode = `STAGE_${nextIdx}_${Date.now().toString().slice(-4)}`;
+    const newStage: ServiceStageConfig = {
+      stageCode: baseCode,
+      name: `Tahap Baru ${nextIdx}`,
+      description: 'Tahap pengerjaan tambahan',
+      orderIndex: editingTpl.stageConfigs.length,
+      tariffRp: 15_000,
+      estimatedMinutes: 20,
+      requiredSkill: editingTpl.code,
+      requirePhotoBefore: false,
+      requirePhotoProcess: false,
+      requirePhotoAfter: true,
+      requireQc: true,
+      active: true,
+    };
+    setEditingTpl({
+      ...editingTpl,
+      stageConfigs: [...editingTpl.stageConfigs, newStage],
+    });
+  };
+
+  const moveTemplateStage = (idx: number, dir: -1 | 1) => {
+    if (!editingTpl) return;
+    const target = idx + dir;
+    if (target < 0 || target >= editingTpl.stageConfigs.length) return;
+    const next = [...editingTpl.stageConfigs];
+    const [item] = next.splice(idx, 1);
+    next.splice(target, 0, item);
+    setEditingTpl({
+      ...editingTpl,
+      stageConfigs: next.map((st, orderIndex) => ({ ...st, orderIndex })),
+    });
+  };
+
+  const removeTemplateStage = (idx: number) => {
+    if (!editingTpl) return;
+    if (editingTpl.stageConfigs.length <= 1) {
+      showToast('Minimal harus ada 1 tahapan pada template.', 'warning');
+      return;
+    }
+    const next = editingTpl.stageConfigs.filter((_, i) => i !== idx);
+    setEditingTpl({
+      ...editingTpl,
+      stageConfigs: next.map((st, orderIndex) => ({ ...st, orderIndex })),
+    });
+  };
+
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Master Layanan & Katalog POS"
-        subtitle="Kelola 35+ item katalog POS (harga, HPP bahan, tautan stok) serta template alur kerja teknisi"
+        subtitle="Kelola 35+ item katalog POS (harga, HPP bahan, tautan stok) serta template alur kerja & tarif tahapan teknisi"
         action={
-          isManager && tab === 'CATALOG' ? (
-            <button
-              type="button"
-              onClick={openNewCatalogModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
-            >
-              <Plus className="h-4 w-4" />
-              Tambah Layanan POS
-            </button>
+          isManager ? (
+            tab === 'CATALOG' ? (
+              <button
+                type="button"
+                onClick={openNewCatalogModal}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              >
+                <Plus className="h-4 w-4" />
+                Tambah Layanan POS
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={syncingAllRates}
+                onClick={async () => {
+                  setSyncingAllRates(true);
+                  try {
+                    await syncActiveRates('Sinkronisasi tarif template ke tugas aktif');
+                  } finally {
+                    setSyncingAllRates(false);
+                  }
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3.5 py-2 text-xs font-bold hover:bg-[var(--surface-secondary)] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingAllRates ? 'animate-spin' : ''}`} />
+                {syncingAllRates ? 'Menyinkronkan...' : 'Sinkronkan Tarif ke Tugas Aktif'}
+              </button>
+            )
           ) : null
         }
       />
@@ -231,11 +314,14 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                     {isManager && (
                       <button
                         type="button"
-                        onClick={() => setEditingTpl(JSON.parse(JSON.stringify(tpl)) as ServiceTemplate)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                        onClick={() => {
+                          setEditingTpl(JSON.parse(JSON.stringify(tpl)) as ServiceTemplate);
+                          setSyncActiveRatesFlag(true);
+                        }}
+                        className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
-                        Edit Tahap
+                        Ubah / Tambah Tahap
                       </button>
                     )}
                   </div>
@@ -408,20 +494,80 @@ export const ServicesAndCatalogScreen: React.FC = () => {
         open={Boolean(editingTpl)}
         onClose={() => setEditingTpl(null)}
         title={`Edit Tahap Template • ${editingTpl?.name ?? ''}`}
+        subtitle="Ubah tarif/estimasi, tambah tahap baru, atur urutan, atau hapus tahap sebelum menyimpan"
         maxWidthClass="max-w-2xl"
       >
         {editingTpl && (
-          <form onSubmit={handleSaveTemplate} className="space-y-3 text-xs">
+          <form onSubmit={(e) => void handleSaveTemplate(e)} className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
+              <span className="font-bold">
+                Total {editingTpl.stageConfigs.length} Tahap • Total Upah{' '}
+                <span className="font-mono-num text-[var(--success)]">
+                  {formatRupiah(editingTpl.stageConfigs.reduce((acc, s) => acc + (s.active ? s.tariffRp : 0), 0))}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={addTemplateStage}
+                className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--primary)] px-3 py-1 text-[11px] font-bold text-[var(--text-inverted)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Tambah Tahap Baru
+              </button>
+            </div>
+
             {editingTpl.stageConfigs.map((st, idx) => (
               <div
                 key={st.stageCode}
                 className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3"
               >
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-inverted)]">
+                      #{idx + 1}
+                    </span>
+                    <span className="font-mono-num text-[10px] font-semibold text-[var(--text-muted)]">
+                      {st.stageCode}
+                    </span>
+                    {!st.active && <StatusBadge label="Nonaktif" tone="neutral" />}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => moveTemplateStage(idx, -1)}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                      title="Naikkan urutan"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === editingTpl.stageConfigs.length - 1}
+                      onClick={() => moveTemplateStage(idx, 1)}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                      title="Turunkan urutan"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={editingTpl.stageConfigs.length <= 1}
+                      onClick={() => removeTemplateStage(idx)}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--error)]/30 bg-[var(--surface-primary)] text-[var(--error)] disabled:opacity-35"
+                      title="Hapus tahap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                  <div className="sm:col-span-2">
                     <label className="mb-1 block text-[11px] font-bold">Nama Tahap</label>
                     <input
                       type="text"
+                      required
                       value={st.name}
                       onChange={(e) => updateStage(idx, { name: e.target.value })}
                       className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
@@ -448,7 +594,42 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold">Keahlian Dibutuhkan</label>
+                    <select
+                      value={st.requiredSkill}
+                      onChange={(e) => updateStage(idx, { requiredSkill: e.target.value as ServiceCode })}
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                    >
+                      {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
+                        <option key={sc} value={sc}>
+                          {SERVICE_CODE_LABELS[sc]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-bold">Deskripsi SOP Singkat</label>
+                    <input
+                      type="text"
+                      value={st.description}
+                      onChange={(e) => updateStage(idx, { description: e.target.value })}
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                    />
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap gap-3 pt-1">
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={st.active}
+                      onChange={(e) => updateStage(idx, { active: e.target.checked })}
+                    />
+                    Aktif
+                  </label>
                   <label className="inline-flex items-center gap-1.5">
                     <input
                       type="checkbox"
@@ -484,19 +665,33 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                 </div>
               </div>
             ))}
+
+            <label className="flex items-start gap-2 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)]/40 p-2.5 font-semibold text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={syncActiveRatesFlag}
+                onChange={(e) => setSyncActiveRatesFlag(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                Sinkronkan perubahan tarif upah &amp; estimasi ke semua tugas antrean aktif (tahap yang sudah QC Approved tidak berubah).
+              </span>
+            </label>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setEditingTpl(null)}
-                className="rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
+                className="min-h-[38px] rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+                disabled={savingTpl}
+                className="min-h-[38px] rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
               >
-                Simpan Template (Naikkan Versi)
+                {savingTpl ? 'Menyimpan...' : 'Simpan & Sinkronkan Template'}
               </button>
             </div>
           </form>

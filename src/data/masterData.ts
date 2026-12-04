@@ -502,25 +502,16 @@ export function createDefaultWhatsAppTemplates(now = Date.now()): WhatsAppTempla
     {
       templateKey: 'RECEIPT_POS',
       title: 'Kwitansi / Bukti Order POS',
-      body: `Halo {{nama_pelanggan}},
+      body: `Halo *{{nama_pelanggan}}*, terima kasih sudah order di *ReShoes Banjarbaru*.
 
-Terima kasih telah melakukan order di ReShoes Banjarbaru.
-
-Berikut bukti order Anda:
-
-No. Order: {{nomor_order}}
+No. Order: *{{nomor_order}}*
 Tanggal: {{tanggal_order}}
-Total: {{total_transaksi}}
-Status Pembayaran: {{status_pembayaran}}
+Total: *{{total_transaksi}}* ({{status_pembayaran}})
 
-Detail layanan:
+Layanan:
 {{daftar_layanan}}
 
-Mohon simpan pesan ini untuk referensi order Anda.
-
-Salam,
-ReShoes Banjarbaru
-Refresh Your Shoes.`,
+Simpan pesan ini sebagai bukti order.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -529,17 +520,11 @@ Refresh Your Shoes.`,
     {
       templateKey: 'ORDER_RECEIVED',
       title: 'Order Telah Diterima',
-      body: `Halo {{nama_pelanggan}},
-
-Sepatu Anda telah kami terima di ReShoes.
-
-No. Order: {{nomor_order}}
+      body: `Halo *{{nama_pelanggan}}*, sepatu Anda telah kami terima.
+No. Order: *{{nomor_order}}*
 Sepatu: {{nama_sepatu}}
 Layanan: {{nama_layanan}}
-
-Sepatu akan melalui proses pemeriksaan dan pengerjaan sesuai kondisi serta kebutuhan materialnya.
-
-Terima kasih telah mempercayakan sepatu Anda kepada ReShoes.`,
+Akan kami info progres pengerjaannya.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -548,16 +533,7 @@ Terima kasih telah mempercayakan sepatu Anda kepada ReShoes.`,
     {
       templateKey: 'IDENTIFY',
       title: 'Pemeriksaan Selesai (IDENTIFY)',
-      body: `Halo {{nama_pelanggan}},
-
-Pemeriksaan awal sepatu Anda telah selesai.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-
-Tim ReShoes telah melakukan identifikasi kondisi sepatu dan kebutuhan pengerjaan. Jika ditemukan kebutuhan tambahan atau perubahan pekerjaan, admin akan menghubungi Anda untuk konfirmasi terlebih dahulu.
-
-Terima kasih.`,
+      body: `Halo *{{nama_pelanggan}}*, pemeriksaan awal *{{nama_sepatu}}* ({{nomor_order}}) sudah selesai. Pengerjaan segera dimulai.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -566,15 +542,7 @@ Terima kasih.`,
     {
       templateKey: 'PREPARE',
       title: 'Persiapan Selesai (PREPARE)',
-      body: `Halo {{nama_pelanggan}},
-
-Tahap persiapan sepatu Anda ({{nama_tahap}}) telah selesai.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-Layanan: {{nama_layanan}}
-
-Pengerjaan akan dilanjutkan ke tahap berikutnya sesuai prosedur dan kondisi material sepatu.`,
+      body: `Halo *{{nama_pelanggan}}*, tahap *{{nama_tahap}}* untuk *{{nama_sepatu}}* ({{nomor_order}}) telah selesai dan lanjut ke tahap berikutnya.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -583,15 +551,7 @@ Pengerjaan akan dilanjutkan ke tahap berikutnya sesuai prosedur dan kondisi mate
     {
       templateKey: 'TREAT',
       title: 'Treatment Material Selesai (TREAT)',
-      body: `Halo {{nama_pelanggan}},
-
-Tahap perawatan material sepatu Anda ({{nama_tahap}}) telah selesai dilakukan.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-Layanan: {{nama_layanan}}
-
-Pengerjaan akan dilanjutkan ke tahap berikutnya sesuai prosedur standar ReShoes.`,
+      body: `Halo *{{nama_pelanggan}}*, treatment *{{nama_tahap}}* untuk *{{nama_sepatu}}* ({{nomor_order}}) sudah selesai dan lanjut ke tahap berikutnya.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -600,16 +560,7 @@ Pengerjaan akan dilanjutkan ke tahap berikutnya sesuai prosedur standar ReShoes.
     {
       templateKey: 'BOND',
       title: 'Bonding Selesai (BOND)',
-      body: `Halo {{nama_pelanggan}},
-
-Tahap bonding atau penyambungan pada sepatu Anda telah selesai dilakukan.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-
-Sepatu selanjutnya akan melalui tahapan lanjutan sesuai kebutuhan pengerjaan, termasuk proses penekanan atau curing apabila diperlukan.
-
-Kami akan memberikan informasi kembali setelah terdapat perkembangan berikutnya.`,
+      body: `Halo *{{nama_pelanggan}}*, tahap bonding *{{nama_sepatu}}* ({{nomor_order}}) selesai. Lanjut proses press & curing.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -618,14 +569,7 @@ Kami akan memberikan informasi kembali setelah terdapat perkembangan berikutnya.
     {
       templateKey: 'PRESS',
       title: 'Pressing Selesai (PRESS)',
-      body: `Halo {{nama_pelanggan}},
-
-Tahap pressing pada sepatu Anda telah selesai.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-
-Pengerjaan akan dilanjutkan sesuai prosedur yang diperlukan sebelum pemeriksaan hasil akhir.`,
+      body: `Halo *{{nama_pelanggan}}*, tahap pressing *{{nama_sepatu}}* ({{nomor_order}}) selesai dan lanjut ke tahap akhir.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -634,14 +578,7 @@ Pengerjaan akan dilanjutkan sesuai prosedur yang diperlukan sebelum pemeriksaan 
     {
       templateKey: 'CURE',
       title: 'Curing Selesai (CURE)',
-      body: `Halo {{nama_pelanggan}},
-
-Tahap curing sepatu Anda telah selesai sesuai proses pengerjaan.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-
-Selanjutnya sepatu akan melalui pemeriksaan hasil akhir/QC sebelum dinyatakan siap.`,
+      body: `Halo *{{nama_pelanggan}}*, tahap curing *{{nama_sepatu}}* ({{nomor_order}}) selesai dan segera masuk pemeriksaan QC.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -650,16 +587,7 @@ Selanjutnya sepatu akan melalui pemeriksaan hasil akhir/QC sebelum dinyatakan si
     {
       templateKey: 'INSPECT',
       title: 'Pemeriksaan Akhir Selesai (INSPECT)',
-      body: `Halo {{nama_pelanggan}},
-
-Pemeriksaan akhir sepatu Anda telah selesai dilakukan.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-
-Tim ReShoes sedang memastikan hasil pengerjaan sesuai dengan pekerjaan yang telah disepakati.
-
-Informasi pengambilan atau pengiriman akan disampaikan oleh admin setelah status order diperbarui.`,
+      body: `Halo *{{nama_pelanggan}}*, pemeriksaan akhir (QC) *{{nama_sepatu}}* ({{nomor_order}}) telah selesai. Info pengambilan segera kami kabari.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -668,17 +596,10 @@ Informasi pengambilan atau pengiriman akan disampaikan oleh admin setelah status
     {
       templateKey: 'READY_FOR_PICKUP',
       title: 'Order Siap Diambil / Dikirim',
-      body: `Halo {{nama_pelanggan}},
-
-Sepatu Anda telah selesai dikerjakan dan siap untuk proses pengambilan/pengiriman.
-
-No. Order: {{nomor_order}}
-Sepatu: {{nama_sepatu}}
-Layanan: {{nama_layanan}}
-
-Silakan hubungi admin ReShoes untuk konfirmasi pengambilan atau pengiriman.
-
-Terima kasih telah mempercayakan sepatu Anda kepada ReShoes.`,
+      body: `Halo *{{nama_pelanggan}}*, sepatu Anda *SIAP DIAMBIL*!
+No. Order: *{{nomor_order}}*
+Sepatu: {{nama_sepatu}} ({{nama_layanan}})
+Silakan hubungi admin ReShoes untuk pengambilan/pengiriman.`,
       active: true,
       requireAdminApproval: false,
       updatedById: 'system_seed',
@@ -790,7 +711,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'OWNER',
       slotCode: 'OWNER',
       linkedTechnicianId: null,
-      pinCode: '112233',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -803,7 +725,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'ADMIN',
       slotCode: 'ADMIN',
       linkedTechnicianId: null,
-      pinCode: '223344',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -816,7 +739,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'TECHNICIAN',
       slotCode: 'TEK-01',
       linkedTechnicianId: 'tech_01',
-      pinCode: '101010',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -829,7 +753,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'TECHNICIAN',
       slotCode: 'TEK-02',
       linkedTechnicianId: 'tech_02',
-      pinCode: '202020',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -842,7 +767,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'TECHNICIAN',
       slotCode: 'TEK-03',
       linkedTechnicianId: 'tech_03',
-      pinCode: '303030',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -855,7 +781,8 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
       role: 'TECHNICIAN',
       slotCode: 'TEK-04',
       linkedTechnicianId: 'tech_04',
-      pinCode: '404040',
+      hasPin: false,
+      pinUpdatedAt: null,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -896,6 +823,7 @@ export function createDefaultSystemSettings(now = Date.now()): SystemSettings {
     deadlineWarningHours: 24,
     deadlineCriticalHours: 6,
     slaIncludeHoldTime: false,
+    autoBackupSupabase: true,
     updatedAt: now,
   };
 }

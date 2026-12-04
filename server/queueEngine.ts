@@ -1,3 +1,4 @@
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,9 +13,11 @@ import {
   DEFAULT_INVENTORY_ITEMS,
   DEFAULT_TECHNICIAN_LEVEL_RATES_RP,
   RESHOES_MASTER_CATALOG,
+  WORKSHOP_CLOUD_CONSTANTS,
 } from '../src/data/masterData.ts';
 import {
   APP_ROLE_LABELS,
+  AppRole,
   ArchiveBatch,
   AssignmentStatus,
   AuditLog,
@@ -34,6 +37,7 @@ import {
   OrderPhoto,
   OrderPhotoDocType,
   OrderStatus,
+  OrderUpdateInput,
   OtherFinancialEntry,
   OwnerFinancialTarget,
   PairInventoryUsage,
@@ -52,10 +56,12 @@ import {
   QcInspection,
   ReworkDefectCategory,
   ReworkRecord,
+  ServiceCode,
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
   ShoeServiceLine,
+  ShoeStageEditItem,
   ShoeStatus,
   StageProgressHistory,
   SystemSettings,
@@ -131,21 +137,181 @@ export class QueueEngineError extends Error {
 
 const MANAGER_ROLES = new Set(['OWNER', 'ADMIN', 'QC_INSPECTOR']);
 
+const CURRENT_APP_SCHEMA_VERSION = 3;
+const CURRENT_APP_BUILD_TAG = '2026.12.03-r1';
+
 export class ProductionQueueEngine {
   private db: DatabaseSync;
+  private dbFilePath: string;
+  public readonly freshDatabaseOnBoot: boolean;
+  public readonly upgradedOnBoot: boolean;
 
   constructor(dbFilePath?: string) {
+    const envPath = process.env.RESHOES_DB_PATH?.trim();
     const targetPath =
       dbFilePath ??
-      (process.env.RESHOES_DB_PATH || path.join(process.cwd(), 'data', 'reshoes_production.db'));
+      (envPath || path.join(process.cwd(), 'data', 'reshoes_production.db'));
+    this.dbFilePath = targetPath;
     if (targetPath !== ':memory:') {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      if (!dbFilePath && !envPath && !fs.existsSync(targetPath)) {
+        this.adoptLegacyDatabaseIfPresent(targetPath);
+      }
     }
     this.db = new DatabaseSync(targetPath);
+    if (targetPath !== ':memory:' && !this.isDatabaseHealthy(this.db)) {
+      this.recoverCorruptDatabase(targetPath);
+    }
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
+    const hasSettingsRow = Boolean(this.db.prepare("SELECT 1 FROM app_kv WHERE key = 'settings' LIMIT 1").get());
+    const hasAnyOrders = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c > 0;
+    const hasAnyPins = (this.db.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c > 0;
+    this.freshDatabaseOnBoot = !hasSettingsRow && !hasAnyOrders && !hasAnyPins;
+    this.upgradedOnBoot = this.createPreUpdateBackupIfNeeded();
     this.seedDefaultsIfEmpty();
+    this.migrateLegacyPinsAndBootstrap();
+  }
+
+  getAppBuildTag(): string {
+    return CURRENT_APP_BUILD_TAG;
+  }
+
+  private isDatabaseHealthy(db: DatabaseSync): boolean {
+    try {
+      const rows = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check?: string }>;
+      if (rows.length !== 1 || rows[0]?.integrity_check !== 'ok') {
+        return false;
+      }
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{ name: string }>;
+      const tableNames = new Set(tables.map((t) => t.name));
+      if (tableNames.has('app_kv')) {
+        db.prepare('SELECT key FROM app_kv LIMIT 1').get();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private findHealthyBackupFile(targetPath: string): string | null {
+    const dirs = [
+      path.join(path.dirname(targetPath), 'backups'),
+      path.join(process.cwd(), 'backups'),
+    ];
+    const candidates: Array<{ full: string; mtime: number; isPreClear: boolean }> = [];
+    for (const dir of dirs) {
+      if (!fs.existsSync(dir)) continue;
+      try {
+        for (const name of fs.readdirSync(dir)) {
+          if (!name.endsWith('.db')) continue;
+          const full = path.join(dir, name);
+          const stat = fs.statSync(full);
+          candidates.push({
+            full,
+            mtime: stat.mtimeMs,
+            isPreClear: name.includes('pre_clear_operational'),
+          });
+        }
+      } catch {
+        // Ignore unreadable backup dir
+      }
+    }
+    // Prefer non-pre_clear backups first (unless only pre_clear exists), newest first
+    candidates.sort((a, b) => {
+      if (a.isPreClear !== b.isPreClear) return a.isPreClear ? 1 : -1;
+      return b.mtime - a.mtime;
+    });
+
+    for (const item of candidates) {
+      try {
+        const probe = new DatabaseSync(item.full, { readOnly: true });
+        try {
+          if (!this.isDatabaseHealthy(probe)) continue;
+          const pinsCount = (probe.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c;
+          const ordersCount = (probe.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+          if (pinsCount > 0 || ordersCount > 0) {
+            return item.full;
+          }
+        } finally {
+          probe.close();
+        }
+      } catch {
+        // Ignore unreadable candidate
+      }
+    }
+    return null;
+  }
+
+  private recoverCorruptDatabase(targetPath: string): void {
+    try {
+      this.db.close();
+    } catch {
+      // Ignore close error
+    }
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm']) {
+      const f = `${targetPath}${suffix}`;
+      if (fs.existsSync(f)) {
+        try {
+          fs.renameSync(f, `${f}.corrupt_${stamp}`);
+        } catch {
+          try {
+            fs.unlinkSync(f);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+    }
+    const backup = this.findHealthyBackupFile(targetPath);
+    if (backup) {
+      fs.copyFileSync(backup, targetPath);
+    }
+    this.db = new DatabaseSync(targetPath);
+  }
+
+  private adoptLegacyDatabaseIfPresent(targetPath: string): void {
+    const candidates = [
+      path.join(process.cwd(), 'reshoes_production.db'),
+      path.join(process.cwd(), '1111111'),
+    ];
+    for (const candidate of candidates) {
+      if (candidate === targetPath || !fs.existsSync(candidate)) continue;
+      try {
+        const probe = new DatabaseSync(candidate);
+        let canAdopt = false;
+        try {
+          if (this.isDatabaseHealthy(probe)) {
+            const ordersCount = (probe.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+            const pinsCount = (probe.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c;
+            canAdopt = ordersCount > 0 || pinsCount > 0;
+            if (canAdopt) {
+              try {
+                probe.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+              } catch {
+                // Ignore checkpoint warning
+              }
+            }
+          }
+        } finally {
+          probe.close();
+        }
+        if (canAdopt) {
+          fs.copyFileSync(candidate, targetPath);
+          return;
+        }
+      } catch {
+        // Ignore unreadable or corrupt legacy file
+      }
+    }
+    const backup = this.findHealthyBackupFile(targetPath);
+    if (backup) {
+      fs.copyFileSync(backup, targetPath);
+    }
   }
 
   close(): void {
@@ -270,7 +436,92 @@ export class ProductionQueueEngine {
         response_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS member_pins (
+        member_id TEXT PRIMARY KEY,
+        pin_hash TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  private hashPin(pin: string): string {
+    const salt = randomBytes(16).toString('hex');
+    const derived = scryptSync(pin, salt, 32).toString('hex');
+    return `${salt}:${derived}`;
+  }
+
+  private verifyPinHash(pin: string, storedHash: string): boolean {
+    const parts = storedHash.split(':');
+    if (parts.length !== 2) return false;
+    const [salt, expectedHex] = parts;
+    if (!salt || !expectedHex) return false;
+    try {
+      const actualBuf = scryptSync(pin, salt, 32);
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      if (actualBuf.length !== expectedBuf.length) return false;
+      return timingSafeEqual(actualBuf, expectedBuf);
+    } catch {
+      return false;
+    }
+  }
+
+  private migrateLegacyPinsAndBootstrap(): void {
+    const now = Date.now();
+    const members = this.getKv<WorkshopMember[]>('members', []);
+    let changed = false;
+    const cleanedMembers = members.map((m) => {
+      if (m.pinCode && m.pinCode.trim()) {
+        const existing = this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(m.id);
+        if (!existing) {
+          this.db
+            .prepare('INSERT INTO member_pins (member_id, pin_hash, updated_at) VALUES (?, ?, ?)')
+            .run(m.id, this.hashPin(m.pinCode.trim()), now);
+        }
+        changed = true;
+      }
+      if ('pinCode' in m) {
+        changed = true;
+      }
+      const { pinCode: _omit, ...rest } = m;
+      void _omit;
+      return rest as WorkshopMember;
+    });
+
+    const bootstrapPin = (process.env.RESHOES_OWNER_BOOTSTRAP_PIN ?? '').trim();
+    if (/^\d{4,8}$/.test(bootstrapPin)) {
+      const owner = cleanedMembers.find((m) => m.role === 'OWNER' && m.active);
+      if (owner) {
+        const existing = this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(owner.id);
+        if (!existing) {
+          this.db
+            .prepare('INSERT INTO member_pins (member_id, pin_hash, updated_at) VALUES (?, ?, ?)')
+            .run(owner.id, this.hashPin(bootstrapPin), now);
+        }
+      }
+    }
+
+    if (changed) {
+      this.setKv('members', cleanedMembers, now);
+    }
+  }
+
+  private sanitizeMembers(members: WorkshopMember[]): WorkshopMember[] {
+    const pinRows = this.db.prepare('SELECT member_id, updated_at FROM member_pins').all() as Array<{
+      member_id: string;
+      updated_at: number;
+    }>;
+    const pinMap = new Map(pinRows.map((r) => [r.member_id, r.updated_at]));
+    return members.map((m) => {
+      const { pinCode: _omit, ...rest } = m;
+      void _omit;
+      const pinUpdatedAt = pinMap.get(m.id) ?? null;
+      return {
+        ...rest,
+        hasPin: pinMap.has(m.id),
+        pinUpdatedAt,
+      };
+    });
   }
 
   private getKv<T>(key: string, fallback: T): T {
@@ -295,41 +546,121 @@ export class ProductionQueueEngine {
       .run(key, JSON.stringify(value), now);
   }
 
-  private seedDefaultsIfEmpty(): void {
-    const existing = this.db.prepare('SELECT value_json FROM app_kv WHERE key = ?').get('settings');
-    if (existing) return;
+  private setKvIfMissing(key: string, value: unknown, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO app_kv (key, value_json, updated_at)
+         VALUES (?, ?, ?)`
+      )
+      .run(key, JSON.stringify(value), now);
+  }
 
+  private getBackupDir(): string | null {
+    if (this.dbFilePath === ':memory:') return null;
+    return path.join(path.dirname(this.dbFilePath), 'backups');
+  }
+
+  createSafetyBackup(label = 'manual'): string | null {
+    if (this.dbFilePath === ':memory:' || !fs.existsSync(this.dbFilePath)) return null;
+    const backupDir = this.getBackupDir();
+    if (!backupDir) return null;
+    fs.mkdirSync(backupDir, { recursive: true });
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Checkpoint best-effort
+    }
+    const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const backupFile = path.join(backupDir, `reshoes_${safeLabel}_${Date.now()}.db`);
+    fs.copyFileSync(this.dbFilePath, backupFile);
+
+    // Keep last 10 backups to avoid unbounded disk growth
+    try {
+      const files = fs
+        .readdirSync(backupDir)
+        .filter((f) => f.endsWith('.db'))
+        .map((f) => ({ name: f, full: path.join(backupDir, f), mtime: fs.statSync(path.join(backupDir, f)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      files.slice(10).forEach((old) => {
+        try {
+          fs.unlinkSync(old.full);
+        } catch {
+          // Ignore prune error
+        }
+      });
+    } catch {
+      // Ignore cleanup error
+    }
+    return backupFile;
+  }
+
+  private createPreUpdateBackupIfNeeded(): boolean {
+    const existingSchema = this.getKv<number>('schema_version', 0);
+    const existingBuildTag = this.getKv<string>('app_build_tag', '');
+    const hasPriorData = Boolean(this.db.prepare('SELECT 1 FROM app_kv LIMIT 1').get());
+    const needsUpgradeBackup =
+      hasPriorData &&
+      (existingSchema < CURRENT_APP_SCHEMA_VERSION ||
+        (existingBuildTag !== '' && existingBuildTag !== CURRENT_APP_BUILD_TAG));
+    if (needsUpgradeBackup) {
+      this.createSafetyBackup(`pre_v${CURRENT_APP_SCHEMA_VERSION}`);
+    }
+    if (existingSchema < CURRENT_APP_SCHEMA_VERSION) {
+      this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, Date.now());
+    }
+    if (existingBuildTag !== CURRENT_APP_BUILD_TAG) {
+      this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, Date.now());
+    }
+    return needsUpgradeBackup;
+  }
+
+  private mergeObjectDefaults<T extends object>(key: string, defaults: T, now: number): void {
+    const existing = this.getKv<Partial<T> | null>(key, null);
+    if (!existing || typeof existing !== 'object') return;
+    const missingKeys = Object.keys(defaults).filter((k) => !(k in existing));
+    if (missingKeys.length > 0) {
+      this.setKv(key, { ...defaults, ...existing }, now);
+    }
+  }
+
+  private seedDefaultsIfEmpty(): void {
     const now = Date.now();
     this.runTx(() => {
-      this.setKv('settings', createDefaultSystemSettings(now), now);
-      this.setKv('members', createDefaultWorkshopMembers(now), now);
-      this.setKv('invites', [], now);
-      this.setKv('technicians', createDefaultTechnicians(now), now);
-      this.setKv('templates', createDefaultServiceTemplates(now), now);
-      this.setKv('catalogItems', [...RESHOES_MASTER_CATALOG], now);
-      this.setKv('inventoryItems', [...DEFAULT_INVENTORY_ITEMS], now);
-      this.setKv('inventoryMovements', [], now);
-      this.setKv('customers', [], now);
-      this.setKv('partners', [], now);
-      this.setKv('pairInventoryUsage', [], now);
-      this.setKv('paymentTransactions', [], now);
-      this.setKv('holdRequests', [], now);
-      this.setKv('reworkRecords', [], now);
-      this.setKv('googleSyncLogs', [], now);
-      this.setKv('workPhotos', [], now);
-      this.setKv('orderPhotos', [], now);
-      this.setKv('payrolls', [], now);
-      this.setKv('payrollPayments', [], now);
-      this.setKv('adjustments', [], now);
-      this.setKv('archiveBatches', [], now);
-      this.setKv('auditLogs', [], now);
-      this.setKv('operatingExpenses', [], now);
-      this.setKv('otherFinancialEntries', [], now);
-      this.setKv('ownerTarget', createDefaultOwnerTarget(now), now);
-      this.setKv('financialSnapshots', [], now);
-      this.setKv('printerSettings', createDefaultPrinterSettings(now), now);
-      this.setKv('whatsappTemplates', createDefaultWhatsAppTemplates(now), now);
-      this.setKv('whatsappLogs', [], now);
+      // Strictly additive: INSERT OR IGNORE preserves 100% of existing workshop records across app updates
+      this.setKvIfMissing('settings', createDefaultSystemSettings(now), now);
+      this.setKvIfMissing('members', createDefaultWorkshopMembers(now), now);
+      this.setKvIfMissing('invites', [], now);
+      this.setKvIfMissing('technicians', createDefaultTechnicians(now), now);
+      this.setKvIfMissing('templates', createDefaultServiceTemplates(now), now);
+      this.setKvIfMissing('catalogItems', [...RESHOES_MASTER_CATALOG], now);
+      this.setKvIfMissing('inventoryItems', [...DEFAULT_INVENTORY_ITEMS], now);
+      this.setKvIfMissing('inventoryMovements', [], now);
+      this.setKvIfMissing('customers', [], now);
+      this.setKvIfMissing('partners', [], now);
+      this.setKvIfMissing('pairInventoryUsage', [], now);
+      this.setKvIfMissing('paymentTransactions', [], now);
+      this.setKvIfMissing('holdRequests', [], now);
+      this.setKvIfMissing('reworkRecords', [], now);
+      this.setKvIfMissing('googleSyncLogs', [], now);
+      this.setKvIfMissing('workPhotos', [], now);
+      this.setKvIfMissing('orderPhotos', [], now);
+      this.setKvIfMissing('payrolls', [], now);
+      this.setKvIfMissing('payrollPayments', [], now);
+      this.setKvIfMissing('adjustments', [], now);
+      this.setKvIfMissing('archiveBatches', [], now);
+      this.setKvIfMissing('auditLogs', [], now);
+      this.setKvIfMissing('operatingExpenses', [], now);
+      this.setKvIfMissing('otherFinancialEntries', [], now);
+      this.setKvIfMissing('ownerTarget', createDefaultOwnerTarget(now), now);
+      this.setKvIfMissing('financialSnapshots', [], now);
+      this.setKvIfMissing('printerSettings', createDefaultPrinterSettings(now), now);
+      this.setKvIfMissing('whatsappTemplates', createDefaultWhatsAppTemplates(now), now);
+      this.setKvIfMissing('whatsappLogs', [], now);
+
+      // Additive property backfill for updated config schemas without overwriting customized fields
+      this.mergeObjectDefaults('settings', createDefaultSystemSettings(now), now);
+      this.mergeObjectDefaults('ownerTarget', createDefaultOwnerTarget(now), now);
+      this.mergeObjectDefaults('printerSettings', createDefaultPrinterSettings(now), now);
     });
   }
 
@@ -521,6 +852,12 @@ export class ProductionQueueEngine {
     this.setKv('auditLogs', [legacyLog, ...existing].slice(0, 500), now);
   }
 
+  private compactText(raw: string, maxLen = 64): string {
+    const clean = (raw || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+
   private emitNotification(params: {
     userId: string;
     workOrderId: string;
@@ -662,8 +999,8 @@ export class ProductionQueueEngine {
               workOrderId: task.shoeId,
               shoeCode: task.shoeCode,
               type: 'TECHNICIAN_TURN',
-              title: 'Giliran Antrean Tersedia',
-              message: `Order berikutnya sudah tersedia untuk Anda: ${task.shoeCode} (${task.stageName} · ${task.serviceName}).`,
+              title: 'Giliran Antrean Siap',
+              message: `${task.shoeCode} · ${task.stageName} (${task.serviceName}) siap diambil.`,
               keyPrefix: `turn:${queueKey}:${task.id}:${task.queueNumber ?? 1}`,
               deepLinkScreen: 'production_queue',
             });
@@ -699,9 +1036,10 @@ export class ProductionQueueEngine {
     ).map((r) => JSON.parse(r.data_json) as TechnicianEarning);
 
     const now = Date.now();
+    const rawMembers = this.getKv('members', createDefaultWorkshopMembers(now));
     return {
       settings: this.getKv('settings', createDefaultSystemSettings(now)),
-      members: this.getKv('members', createDefaultWorkshopMembers(now)),
+      members: this.sanitizeMembers(rawMembers),
       invites: this.getKv('invites', []),
       technicians: this.getKv('technicians', createDefaultTechnicians(now)),
       templates: this.getKv('templates', createDefaultServiceTemplates(now)),
@@ -742,6 +1080,214 @@ export class ProductionQueueEngine {
     };
   }
 
+  getPublicAccounts(): { accounts: WorkshopMember[]; ownerInitialized: boolean } {
+    const members = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers()));
+    const owner = members.find((m) => m.role === 'OWNER' && m.active) ?? members.find((m) => m.role === 'OWNER');
+    return {
+      accounts: members,
+      ownerInitialized: Boolean(owner?.hasPin),
+    };
+  }
+
+  setupInitialOwnerPin(pin: string): { member: WorkshopMember; snapshot: ServerStateSnapshot } {
+    const cleanedPin = (pin ?? '').trim();
+    if (!/^\d{4,8}$/.test(cleanedPin)) {
+      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'PIN wajib terdiri dari 4 sampai 8 digit angka.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      const owner = members.find((m) => m.role === 'OWNER' && m.active) ?? members.find((m) => m.role === 'OWNER');
+      if (!owner) {
+        throw new QueueEngineError(404, 'OWNER_NOT_FOUND', 'Akun Owner tidak ditemukan.');
+      }
+      const existingPin = this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(owner.id);
+      if (existingPin) {
+        throw new QueueEngineError(
+          409,
+          'PIN_ALREADY_INITIALIZED',
+          'PIN Owner sudah aktif. Masuk menggunakan PIN Owner saat ini untuk mengubahnya.'
+        );
+      }
+      this.db
+        .prepare('INSERT INTO member_pins (member_id, pin_hash, updated_at) VALUES (?, ?, ?)')
+        .run(owner.id, this.hashPin(cleanedPin), now);
+      const nextMembers = members.map((m) => {
+        const { pinCode: _omit, ...rest } = m;
+        void _omit;
+        return m.id === owner.id ? { ...rest, hasPin: true, pinUpdatedAt: now, updatedAt: now } : rest;
+      });
+      this.setKv('members', nextMembers, now);
+      this.insertAuditLog(owner, 'OWNER_PIN_INITIALIZED', 'WorkshopMember', owner.id, `PIN awal Owner ${owner.displayName} diaktifkan`);
+      const snapshot = this.getFullSnapshot();
+      const updatedOwner = snapshot.members.find((m) => m.id === owner.id)!;
+      return { member: updatedOwner, snapshot };
+    });
+  }
+
+  authenticateWithPin(memberId: string, pin: string): { member: WorkshopMember; snapshot: ServerStateSnapshot } {
+    const cleanedId = (memberId ?? '').trim();
+    const cleanedPin = (pin ?? '').trim();
+    if (!cleanedId || !cleanedPin) {
+      throw new QueueEngineError(400, 'PIN_REQUIRED', 'Akun dan PIN wajib diisi.');
+    }
+    const members = this.getKv<WorkshopMember[]>('members', []);
+    const target = members.find((m) => m.id === cleanedId && m.active);
+    if (!target) {
+      throw new QueueEngineError(403, 'ACCOUNT_INACTIVE', 'Akun tidak ditemukan atau sedang nonaktif.');
+    }
+    const pinRow = this.db
+      .prepare('SELECT pin_hash FROM member_pins WHERE member_id = ?')
+      .get(target.id) as { pin_hash: string } | undefined;
+    if (!pinRow) {
+      throw new QueueEngineError(
+        403,
+        'PIN_NOT_CONFIGURED',
+        target.role === 'OWNER'
+          ? 'PIN Owner belum dibuat. Silakan buat PIN Owner terlebih dahulu.'
+          : 'PIN akun ini belum diatur oleh Owner. Hubungi Owner untuk mengatur PIN.'
+      );
+    }
+    if (!this.verifyPinHash(cleanedPin, pinRow.pin_hash)) {
+      throw new QueueEngineError(401, 'INVALID_PIN', 'PIN salah. Periksa kembali PIN akun Anda.');
+    }
+    const snapshot = this.getFullSnapshot();
+    const sanitized = snapshot.members.find((m) => m.id === target.id)!;
+    return { member: sanitized, snapshot };
+  }
+
+  setMemberPin(actorId: string | undefined, targetMemberId: string, pin: string): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat mengatur atau mengubah PIN akun.');
+    }
+    const cleanedPin = (pin ?? '').trim();
+    if (!/^\d{4,8}$/.test(cleanedPin)) {
+      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'PIN wajib terdiri dari 4 sampai 8 digit angka.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', []);
+      const target = members.find((m) => m.id === targetMemberId);
+      if (!target) {
+        throw new QueueEngineError(404, 'MEMBER_NOT_FOUND', 'Akun workshop tidak ditemukan.');
+      }
+      this.db
+        .prepare(
+          `INSERT INTO member_pins (member_id, pin_hash, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(member_id) DO UPDATE SET pin_hash = excluded.pin_hash, updated_at = excluded.updated_at`
+        )
+        .run(target.id, this.hashPin(cleanedPin), now);
+      const nextMembers = members.map((m) => {
+        const { pinCode: _omit, ...rest } = m;
+        void _omit;
+        return m.id === target.id ? { ...rest, hasPin: true, pinUpdatedAt: now, updatedAt: now } : rest;
+      });
+      this.setKv('members', nextMembers, now);
+      this.insertAuditLog(
+        actor,
+        'SET_MEMBER_PIN',
+        'WorkshopMember',
+        target.id,
+        `Owner memperbarui PIN akses untuk ${target.displayName} (${target.slotCode})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertWorkshopMember(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      email: string;
+      displayName: string;
+      role: AppRole;
+      slotCode: string;
+      linkedTechnicianId?: string | null;
+      pin?: string;
+      active?: boolean;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat menambah atau mengubah slot akun workshop.');
+    }
+    const email = (input.email ?? '').trim().toLowerCase();
+    const displayName = (input.displayName ?? '').trim();
+    if (!email || !displayName) {
+      throw new QueueEngineError(400, 'INVALID_MEMBER', 'Nama tampilan dan email akun wajib diisi.');
+    }
+    const cleanedPin = (input.pin ?? '').trim();
+    if (!input.id && !/^\d{4,8}$/.test(cleanedPin)) {
+      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'Akun baru wajib diberi PIN 4–8 digit angka.');
+    }
+    if (cleanedPin && !/^\d{4,8}$/.test(cleanedPin)) {
+      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'PIN wajib terdiri dari 4 sampai 8 digit angka.');
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', []);
+      const existing = input.id ? members.find((m) => m.id === input.id) : undefined;
+      const desiredActive = input.active ?? existing?.active ?? true;
+
+      const activePool = members.filter((m) => m.active && m.id !== existing?.id);
+      if (desiredActive) {
+        if (activePool.length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS) {
+          throw new QueueEngineError(400, 'MAX_ACCOUNTS_REACHED', `Maksimum ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} akun workshop aktif tercapai.`);
+        }
+        if (input.role === 'ADMIN' && activePool.filter((m) => m.role === 'ADMIN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ADMIN_ACCOUNTS) {
+          throw new QueueEngineError(400, 'MAX_ADMIN_REACHED', 'Maksimal 1 akun Admin Workshop aktif.');
+        }
+        if (input.role === 'TECHNICIAN' && activePool.filter((m) => m.role === 'TECHNICIAN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_TECHNICIAN_ACCOUNTS) {
+          throw new QueueEngineError(400, 'MAX_TECH_REACHED', 'Maksimal 4 akun Teknisi aktif.');
+        }
+      }
+
+      const memberId = existing?.id ?? generateId('acc');
+      if (cleanedPin) {
+        this.db
+          .prepare(
+            `INSERT INTO member_pins (member_id, pin_hash, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(member_id) DO UPDATE SET pin_hash = excluded.pin_hash, updated_at = excluded.updated_at`
+          )
+          .run(memberId, this.hashPin(cleanedPin), now);
+      }
+
+      const hasPinRow = Boolean(this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(memberId));
+      const nextMember: WorkshopMember = {
+        id: memberId,
+        uid: existing?.uid ?? memberId,
+        email,
+        displayName,
+        role: input.role,
+        slotCode: (input.slotCode ?? '').trim().toUpperCase() || (input.role === 'ADMIN' ? 'ADMIN' : 'TEK'),
+        linkedTechnicianId: input.linkedTechnicianId ?? null,
+        hasPin: hasPinRow,
+        pinUpdatedAt: cleanedPin ? now : (existing?.pinUpdatedAt ?? null),
+        active: desiredActive,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      const nextMembers = existing
+        ? members.map((m) => (m.id === memberId ? nextMember : m))
+        : [...members, nextMember];
+
+      this.setKv('members', nextMembers, now);
+      this.insertAuditLog(
+        actor,
+        existing ? 'UPDATE_WORKSHOP_MEMBER' : 'ADD_WORKSHOP_MEMBER',
+        'WorkshopMember',
+        memberId,
+        `${existing ? 'Perbarui' : 'Tambah'} akun ${displayName} (${APP_ROLE_LABELS[input.role]})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
   /**
    * Synchronizes non-queue KV collections (inventory, payrolls, opex, templates, catalog, settings, members)
    * without overwriting server-authoritative queue/production tables.
@@ -752,6 +1298,15 @@ export class ProductionQueueEngine {
     auditEntry?: { action: string; entityType: string; entityId: string; details: string }
   ): ServerStateSnapshot {
     const actor = this.requireActor(actorId);
+    if ((patch.members !== undefined || patch.invites !== undefined) && actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat mengelola akun workshop.');
+    }
+    if (
+      (patch.settings !== undefined || patch.templates !== undefined || patch.technicians !== undefined || patch.catalogItems !== undefined) &&
+      !MANAGER_ROLES.has(actor.role)
+    ) {
+      throw new QueueEngineError(403, 'FORBIDDEN_SUPERVISOR_ONLY', 'Pengaturan master hanya diizinkan untuk Owner / Admin / QC.');
+    }
     const kvKeys: Array<keyof ServerStateSnapshot> = [
       'settings',
       'members',
@@ -787,7 +1342,30 @@ export class ProductionQueueEngine {
       const now = Date.now();
       kvKeys.forEach((k) => {
         if (patch[k] !== undefined) {
-          this.setKv(k, patch[k], now);
+          if (k === 'members' && Array.isArray(patch.members)) {
+            const sanitizedList = patch.members.map((m) => {
+              const { pinCode: maybePin, ...rest } = m;
+              if (actor.role === 'OWNER' && maybePin && /^\d{4,8}$/.test(maybePin.trim())) {
+                const exists = this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(m.id);
+                if (!exists) {
+                  this.db
+                    .prepare('INSERT INTO member_pins (member_id, pin_hash, updated_at) VALUES (?, ?, ?)')
+                    .run(m.id, this.hashPin(maybePin.trim()), now);
+                }
+              }
+              return rest as WorkshopMember;
+            });
+            const activeIds = new Set(sanitizedList.map((m) => m.id));
+            const pinRows = this.db.prepare('SELECT member_id FROM member_pins').all() as Array<{ member_id: string }>;
+            pinRows.forEach((row) => {
+              if (!activeIds.has(row.member_id)) {
+                this.db.prepare('DELETE FROM member_pins WHERE member_id = ?').run(row.member_id);
+              }
+            });
+            this.setKv('members', sanitizedList, now);
+          } else {
+            this.setKv(k, patch[k], now);
+          }
         }
       });
       if (auditEntry && auditEntry.action && auditEntry.entityType) {
@@ -1179,8 +1757,8 @@ export class ProductionQueueEngine {
           workOrderId: shoe.id,
           shoeCode: shoe.shoeCode,
           type: 'NEW_ORDER',
-          title: 'Order Baru Masuk Antrean',
-          message: `Antrean ${queueCode} (${shoe.shoeCode} · ${shoe.serviceName}) masuk ke antrean produksi.`,
+          title: 'Order Baru Masuk',
+          message: `${queueCode} · ${shoe.shoeCode} (${shoe.serviceName})`,
           keyPrefix: `new_order:${shoe.id}`,
           deepLinkScreen: 'production_control_center',
         });
@@ -1689,8 +2267,8 @@ export class ProductionQueueEngine {
           workOrderId: task.shoeId,
           shoeCode: task.shoeCode,
           type: 'STAGE_COMPLETED',
-          title: 'Tahapan Selesai — Menunggu QC',
-          message: `Order ${task.shoeCode} telah menyelesaikan tahap ${task.stageName} oleh ${task.technicianName || actor.displayName}.`,
+          title: 'Menunggu QC',
+          message: `${task.shoeCode} · ${task.stageName} (${task.technicianName || actor.displayName})`,
           keyPrefix: `submitted:${task.id}:${now}`,
           deepLinkScreen: 'qc',
         });
@@ -1896,8 +2474,8 @@ export class ProductionQueueEngine {
         workOrderId: asg.shoeId,
         shoeCode: asg.shoeCode,
         type: 'QC_APPROVED',
-        title: 'QC Disetujui',
-        message: `Order ${asg.shoeCode} (${asg.stageName}) berhasil melewati pemeriksaan QC. Upah Rp${wageInfo.amountRp.toLocaleString('id-ID')} tercatat.`,
+        title: 'QC Lolos',
+        message: `${asg.shoeCode} · ${asg.stageName} (+Rp${wageInfo.amountRp.toLocaleString('id-ID')})`,
         idempotencyKey: `qc_approved:${asg.id}`,
         deepLinkScreen: 'production_queue',
       });
@@ -2052,8 +2630,8 @@ export class ProductionQueueEngine {
           workOrderId: reworkTarget.shoeId,
           shoeCode: reworkTarget.shoeCode,
           type: 'REWORK',
-          title: 'Perlu Perbaikan (Rework)',
-          message: `Order ${reworkTarget.shoeCode} (${reworkTarget.stageName}) membutuhkan pengerjaan ulang: ${reason}`,
+          title: 'Rework QC',
+          message: `${reworkTarget.shoeCode} · ${reworkTarget.stageName}: ${this.compactText(reason)}`,
           idempotencyKey: `rework:${reworkTarget.id}:${reworkTarget.reworkCount + 1}`,
           deepLinkScreen: 'production_queue',
         });
@@ -2198,8 +2776,8 @@ export class ProductionQueueEngine {
           workOrderId: shoe.id,
           shoeCode: shoe.shoeCode,
           type: 'HOLD',
-          title: `Order Ditahan (${params.queueStatus})`,
-          message: `Order ${shoe.shoeCode} ditahan karena membutuhkan pemeriksaan: ${reason}`,
+          title: `Status ${params.queueStatus}`,
+          message: `${shoe.shoeCode}: ${this.compactText(reason)}`,
           keyPrefix: `hold:${shoe.id}:${now}`,
           deepLinkScreen: 'production_control_center',
         });
@@ -2309,8 +2887,8 @@ export class ProductionQueueEngine {
             workOrderId: asg.shoeId,
             shoeCode: asg.shoeCode,
             type: 'REMINDER',
-            title: 'Pengingat Pekerjaan',
-            message: `Anda masih memiliki pekerjaan yang belum dimulai: ${asg.shoeCode} (${asg.stageName}).`,
+            title: 'Belum Dimulai',
+            message: `${asg.shoeCode} · ${asg.stageName} menunggu dimulai.`,
             idempotencyKey: `reminder:${asg.id}:${hourBucket}`,
             deepLinkScreen: 'production_queue',
           });
@@ -2325,8 +2903,8 @@ export class ProductionQueueEngine {
             workOrderId: asg.shoeId,
             shoeCode: asg.shoeCode,
             type: 'OVERDUE',
-            title: 'Order Melewati Batas Waktu',
-            message: `Order ${asg.shoeCode} (${asg.stageName}) melewati batas estimasi waktu pengerjaan.`,
+            title: 'Lewat Tenggat',
+            message: `${asg.shoeCode} · ${asg.stageName} melewati batas waktu.`,
             keyPrefix: `overdue:${asg.shoeId}:${hourBucket}`,
             deepLinkScreen: 'production_control_center',
           });
@@ -2943,8 +3521,8 @@ export class ProductionQueueEngine {
         workOrderId: shoe.id,
         shoeCode: shoe.shoeCode,
         type: 'HOLD',
-        title: 'Pengajuan Hold Baru',
-        message: `${reqRecord.technicianName} mengajukan Hold untuk ${shoe.queueCode || shoe.shoeCode} (${duration} mnt): ${reason}`,
+        title: 'Pengajuan Hold',
+        message: `${reqRecord.technicianName} · ${shoe.queueCode || shoe.shoeCode} (${duration}m): ${this.compactText(reason, 54)}`,
         keyPrefix: `hold_req:${reqRecord.id}`,
         deepLinkScreen: 'production_control_center',
       });
@@ -3018,8 +3596,8 @@ export class ProductionQueueEngine {
         workOrderId: req.shoeId,
         shoeCode: req.shoeCode,
         type: params.decision === 'APPROVED' ? 'HOLD_APPROVED' : 'HOLD_REJECTED',
-        title: params.decision === 'APPROVED' ? 'Pengajuan Hold Disetujui' : 'Pengajuan Hold Ditolak',
-        message: `${req.shoeCode}: ${params.decision === 'APPROVED' ? 'Disetujui masuk status HOLD' : 'Ditolak'} oleh ${reviewer.displayName} (${notes}).`,
+        title: params.decision === 'APPROVED' ? 'Hold Disetujui' : 'Hold Ditolak',
+        message: `${req.shoeCode} · ${reviewer.displayName}: ${this.compactText(notes, 54)}`,
         idempotencyKey: `hold_decision:${req.id}:${params.decision}`,
         deepLinkScreen: 'production_queue',
       });
@@ -3113,6 +3691,512 @@ export class ProductionQueueEngine {
     });
   }
 
+  updateOrderDetails(actorId: string | undefined, orderId: string, input: OrderUpdateInput): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    if (!input.customerName || !input.customerName.trim()) {
+      throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra wajib diisi.');
+    }
+    return this.runTx(() => {
+      const row = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as { data_json: string } | undefined;
+      if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
+      const order = JSON.parse(row.data_json) as Order;
+      if (order.archived) {
+        throw new QueueEngineError(409, 'ORDER_ARCHIVED', 'Order yang sudah diarsipkan tidak dapat diubah.');
+      }
+
+      const now = Date.now();
+      const partners = this.getKv<Partner[]>('partners', []);
+      const customers = this.getKv<Customer[]>('customers', []);
+
+      const nextEntityType: OrderEntityType = input.entityType === 'PARTNER' ? 'PARTNER' : input.entityType === 'CUSTOMER' ? 'CUSTOMER' : (order.entityType ?? 'CUSTOMER');
+      let resolvedPartner: Partner | undefined;
+      let resolvedPartnerId = input.partnerId !== undefined ? input.partnerId : order.partnerId ?? null;
+      let resolvedCustomerId = input.customerId !== undefined ? input.customerId : order.customerId ?? null;
+      if (nextEntityType === 'PARTNER') {
+        resolvedPartner =
+          partners.find((p) => p.id === resolvedPartnerId) ??
+          partners.find((p) => p.partnerName.toLowerCase() === input.customerName.trim().toLowerCase());
+        resolvedPartnerId = resolvedPartner?.id ?? resolvedPartnerId;
+        resolvedCustomerId = null;
+      } else {
+        resolvedPartnerId = null;
+        if (!resolvedCustomerId && input.customerPhone) {
+          const matchedCust = customers.find((c) => c.phone === input.customerPhone?.trim());
+          resolvedCustomerId = matchedCust?.id ?? null;
+        }
+      }
+
+      const displayName = resolvedPartner?.partnerName ?? input.customerName.trim();
+      const displayPhone = input.customerPhone !== undefined ? (input.customerPhone?.trim() || null) : (order.customerPhone ?? null);
+      const nextDeadline =
+        input.deadlineMillis && Number.isFinite(input.deadlineMillis) && input.deadlineMillis > 0
+          ? Number(input.deadlineMillis)
+          : order.deadlineMillis;
+
+      const orderShoes = (
+        this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ? ORDER BY global_queue_seq ASC').all(order.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+
+      const shoePatchMap = new Map((input.shoes ?? []).map((s) => [s.id, s]));
+      const updatedShoes: Shoe[] = orderShoes.map((shoe) => {
+        const patch = shoePatchMap.get(shoe.id);
+        const nextBrand = patch?.brand?.trim() || shoe.brand;
+        const nextModel = patch && patch.model !== undefined ? (patch.model?.trim() || null) : shoe.model ?? null;
+        const nextColor = patch && patch.color !== undefined ? (patch.color?.trim() || null) : shoe.color ?? null;
+        const nextMaterial = patch && patch.material !== undefined ? (patch.material?.trim() || null) : shoe.material ?? null;
+        const nextNotes =
+          patch && patch.initialConditionNotes !== undefined
+            ? (patch.initialConditionNotes?.trim() || null)
+            : shoe.initialConditionNotes ?? null;
+        const nextPrice = patch ? Math.max(0, Number(patch.posPriceRp) || 0) : shoe.posPriceRp;
+        const nextMatCost = patch ? Math.max(0, Number(patch.directMaterialCostRp) || 0) : shoe.directMaterialCostRp;
+        const nextShoeDeadline =
+          patch?.deadlineMillis && Number.isFinite(patch.deadlineMillis) && patch.deadlineMillis > 0
+            ? Number(patch.deadlineMillis)
+            : input.deadlineMillis
+              ? nextDeadline
+              : shoe.deadlineMillis;
+
+        const nextShoe: Shoe = {
+          ...shoe,
+          entityType: nextEntityType,
+          customerId: resolvedCustomerId,
+          partnerId: resolvedPartnerId,
+          partnerName: nextEntityType === 'PARTNER' ? displayName : null,
+          customerName: displayName,
+          brand: nextBrand,
+          model: nextModel,
+          color: nextColor,
+          material: nextMaterial,
+          initialConditionNotes: nextNotes,
+          posPriceRp: nextPrice,
+          directMaterialCostRp: nextMatCost,
+          deadlineMillis: nextShoeDeadline,
+          updatedAt: now,
+        };
+        this.saveShoe(nextShoe);
+
+        const nextSummary = `${nextShoe.brand}${nextShoe.model ? ` ${nextShoe.model}` : ''} (${nextShoe.color || '-'})`;
+        const shoeAssignments = (
+          this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ?').all(shoe.id) as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+        shoeAssignments.forEach((asg) => {
+          if (!asg.archived) {
+            this.saveAssignment({
+              ...asg,
+              shoeSummary: nextSummary,
+              deadlineMillis: asg.status === 'APPROVED' ? asg.deadlineMillis : nextShoeDeadline,
+              updatedAt: now,
+            });
+          }
+        });
+        return nextShoe;
+      });
+
+      const expressFeeRp = Math.max(0, Number(input.expressFeeRp ?? order.expressFeeRp) || 0);
+      const deliveryFeeRp = Math.max(0, Number(input.deliveryFeeRp ?? order.deliveryFeeRp) || 0);
+      const discountRp = Math.max(0, Number(input.discountRp ?? order.discountRp) || 0);
+      const otherDirectCostRp = Math.max(0, Number(input.otherDirectCostRp ?? order.otherDirectCostRp ?? 0) || 0);
+      const posSubtotalRp = updatedShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+      const totalBillRp = Math.max(0, posSubtotalRp + expressFeeRp + deliveryFeeRp - discountRp);
+
+      if (order.amountPaidRp > totalBillRp && totalBillRp > 0) {
+        throw new QueueEngineError(
+          400,
+          'BILL_BELOW_PAID',
+          `Total tagihan baru (Rp${totalBillRp.toLocaleString('id-ID')}) lebih kecil dari pembayaran yang sudah masuk (Rp${order.amountPaidRp.toLocaleString('id-ID')}). Lakukan reversal pembayaran terlebih dahulu.`
+        );
+      }
+
+      const paymentStatus: OrderPaymentStatus =
+        order.amountPaidRp <= 0
+          ? 'UNPAID'
+          : order.amountPaidRp >= totalBillRp
+            ? 'PAID'
+            : order.amountPaidRp > order.downPaymentRp
+              ? 'PARTIAL'
+              : 'DP';
+
+      const updatedOrder: Order = {
+        ...order,
+        entityType: nextEntityType,
+        customerId: resolvedCustomerId,
+        partnerId: resolvedPartnerId,
+        partnerName: nextEntityType === 'PARTNER' ? displayName : null,
+        partnerOrderNumber:
+          input.partnerOrderNumber !== undefined
+            ? (input.partnerOrderNumber?.trim() || null)
+            : (nextEntityType === 'PARTNER' ? (order.partnerOrderNumber ?? `MTR-${order.orderNumber}`) : null),
+        customerName: displayName,
+        customerPhone: displayPhone,
+        notes: input.notes !== undefined ? (input.notes?.trim() || null) : order.notes,
+        orderSource: input.orderSource ?? order.orderSource,
+        deadlineMillis: nextDeadline,
+        expressFeeRp,
+        deliveryFeeRp,
+        discountRp,
+        otherDirectCostRp,
+        posSubtotalRp,
+        totalBillRp,
+        paymentStatus,
+        updatedAt: now,
+      };
+      this.saveOrder(updatedOrder);
+
+      this.insertAuditLog(
+        actor,
+        'UPDATE_ORDER_DETAILS',
+        'Order',
+        order.id,
+        `Order ${order.orderNumber} diperbarui (${displayName} • Total Rp${totalBillRp.toLocaleString('id-ID')})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateShoeStages(
+    actorId: string | undefined,
+    shoeId: string,
+    stages: ShoeStageEditItem[]
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    if (!Array.isArray(stages) || stages.length === 0) {
+      throw new QueueEngineError(400, 'STAGES_REQUIRED', 'Sepatu wajib memiliki minimal 1 tahapan pengerjaan.');
+    }
+    return this.runTx(() => {
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(shoeId) as { data_json: string } | undefined;
+      if (!sRow) throw new QueueEngineError(404, 'SHOE_NOT_FOUND', 'Sepatu tidak ditemukan.');
+      const shoe = JSON.parse(sRow.data_json) as Shoe;
+      if (shoe.archived) {
+        throw new QueueEngineError(409, 'SHOE_ARCHIVED', 'Sepatu yang sudah diarsipkan tidak dapat diubah tahapannya.');
+      }
+
+      const now = Date.now();
+      const existingAssignments = (
+        this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? ORDER BY stage_order ASC').all(shoe.id) as Array<{
+          data_json: string;
+        }>
+      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+      const existingMap = new Map(existingAssignments.map((a) => [a.id, a]));
+      const approvedStages = existingAssignments.filter((a) => a.status === 'APPROVED');
+      const approvedIds = new Set(approvedStages.map((a) => a.id));
+
+      const editableInputs = stages.filter((st) => !(st.id && approvedIds.has(st.id)));
+      const totalStageCount = approvedStages.length + editableInputs.length;
+      if (totalStageCount === 0) {
+        throw new QueueEngineError(400, 'STAGES_REQUIRED', 'Sepatu wajib memiliki minimal 1 tahapan pengerjaan.');
+      }
+
+      const keptEditableIds = new Set(editableInputs.map((st) => st.id).filter((id): id is string => Boolean(id)));
+      const affectedQueueKeys = new Set<string>();
+
+      // Delete removed non-approved stages
+      existingAssignments.forEach((old) => {
+        if (old.status !== 'APPROVED' && !keptEditableIds.has(old.id)) {
+          affectedQueueKeys.add(old.stageQueueKey ?? `${old.serviceCode}:${old.stageCode}`);
+          this.db.prepare('DELETE FROM work_assignments WHERE id = ?').run(old.id);
+        }
+      });
+
+      const shoeSummary = `${shoe.brand}${shoe.model ? ` ${shoe.model}` : ''} (${shoe.color || '-'})`;
+      const finalAssignments: WorkAssignment[] = [];
+
+      // Keep approved stages in front with clean stageOrder
+      approvedStages.forEach((asg, idx) => {
+        const updatedApproved: WorkAssignment = {
+          ...asg,
+          stageOrder: idx,
+          updatedAt: now,
+        };
+        this.saveAssignment(updatedApproved);
+        finalAssignments.push(updatedApproved);
+      });
+
+      editableInputs.forEach((item, idx) => {
+        const stageOrder = approvedStages.length + idx;
+        const serviceCode: ServiceCode = item.serviceCode || shoe.serviceCode;
+        const stageName = (item.stageName || '').trim() || `Tahap ${stageOrder + 1}`;
+        const rawCode = (item.stageCode || stageName)
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 48);
+        const stageCode = rawCode || `STG_${stageOrder + 1}`;
+        const stageQueueKey = `${serviceCode}:${stageCode}`;
+        affectedQueueKeys.add(stageQueueKey);
+
+        const prev = item.id ? existingMap.get(item.id) : undefined;
+        if (prev && prev.status !== 'APPROVED') {
+          if (prev.stageQueueKey) affectedQueueKeys.add(prev.stageQueueKey);
+          const isFirstPending = idx === 0;
+          let nextStatus: AssignmentStatus = prev.status;
+          if (isFirstPending) {
+            if (nextStatus === 'LOCKED') nextStatus = 'WAITING';
+          } else if (nextStatus === 'WAITING' || nextStatus === 'READY') {
+            nextStatus = 'LOCKED';
+          }
+
+          const updatedAsg: WorkAssignment = {
+            ...prev,
+            serviceCode,
+            serviceName: (item.serviceName || prev.serviceName).trim() || shoe.serviceName,
+            stageCode,
+            stageName,
+            stageOrder,
+            requiredSkill: item.requiredSkill || serviceCode,
+            estimatedMinutes: Math.max(5, Number(item.estimatedMinutes) || 15),
+            wageSnapshotRp: Math.max(0, Number(item.wageSnapshotRp) || 0),
+            requireQc: Boolean(item.requireQc),
+            requirePhotoBefore: Boolean(item.requirePhotoBefore),
+            requirePhotoProcess: Boolean(item.requirePhotoProcess),
+            requirePhotoAfter: Boolean(item.requirePhotoAfter),
+            stageQueueKey,
+            status: nextStatus,
+            shoeSummary,
+            updatedAt: now,
+          };
+          this.saveAssignment(updatedAsg);
+          finalAssignments.push(updatedAsg);
+        } else {
+          const maxQRow = this.db
+            .prepare('SELECT COALESCE(MAX(queue_number), 0) AS max_q FROM work_assignments WHERE stage_queue_key = ? AND archived = 0')
+            .get(stageQueueKey) as { max_q: number };
+          const queueNumber = maxQRow.max_q + 1;
+          const isFirstPending = idx === 0;
+
+          const newAsg: WorkAssignment = {
+            id: generateId('asg'),
+            orderId: shoe.orderId,
+            orderNumber: shoe.orderNumber,
+            shoeId: shoe.id,
+            shoeCode: shoe.shoeCode,
+            shoeSummary,
+            serviceCode,
+            serviceName: (item.serviceName || shoe.serviceName).trim() || shoe.serviceName,
+            stageCode,
+            stageName,
+            stageOrder,
+            requiredSkill: item.requiredSkill || serviceCode,
+            estimatedMinutes: Math.max(5, Number(item.estimatedMinutes) || 15),
+            wageSnapshotRp: Math.max(0, Number(item.wageSnapshotRp) || 0),
+            requireQc: Boolean(item.requireQc),
+            requirePhotoBefore: Boolean(item.requirePhotoBefore),
+            requirePhotoProcess: Boolean(item.requirePhotoProcess),
+            requirePhotoAfter: Boolean(item.requirePhotoAfter),
+            status: isFirstPending ? 'WAITING' : 'LOCKED',
+            technicianId: null,
+            technicianName: null,
+            assignedToAccountId: null,
+            workNotes: null,
+            qcRejectionReason: null,
+            reworkCount: 0,
+            photoCount: 0,
+            archived: false,
+            archiveBatchId: null,
+            deadlineMillis: shoe.deadlineMillis,
+            queueNumber,
+            stageQueueKey,
+            claimedAtMillis: null,
+            startedAtMillis: null,
+            completedAtMillis: null,
+            approvedAtMillis: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          this.saveAssignment(newAsg);
+          finalAssignments.push(newAsg);
+        }
+      });
+
+      const firstPending = finalAssignments.find((a) => a.status !== 'APPROVED');
+      const allDone = !firstPending;
+      let nextShoeStatus: ShoeStatus = 'COMPLETED';
+      if (firstPending) {
+        if (firstPending.status === 'PENDING_QC') nextShoeStatus = 'PENDING_QC';
+        else if (firstPending.status === 'REWORK') nextShoeStatus = 'REWORK';
+        else if (firstPending.status === 'CLAIMED' || firstPending.status === 'IN_PROGRESS') nextShoeStatus = 'IN_PROGRESS';
+        else nextShoeStatus = 'WAITING';
+      }
+
+      const updatedShoe: Shoe = {
+        ...shoe,
+        status: nextShoeStatus,
+        queueStatus: allDone ? 'COMPLETED' : (shoe.queueStatus === 'COMPLETED' ? 'ACTIVE' : shoe.queueStatus ?? 'ACTIVE'),
+        currentStageIndex: approvedStages.length,
+        totalStages: finalAssignments.length,
+        recognizedRevenueAtMillis: allDone ? (shoe.recognizedRevenueAtMillis ?? now) : null,
+        updatedAt: now,
+      };
+      this.saveShoe(updatedShoe);
+
+      const orderShoes = (
+        this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(shoe.orderId) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+      const isOrderCompleted = orderShoes.length > 0 && orderShoes.every((s) => s.status === 'COMPLETED' || s.status === 'ARCHIVED');
+      const hasInProgress = orderShoes.some((s) => s.status === 'IN_PROGRESS' || s.status === 'PENDING_QC' || s.status === 'REWORK' || s.currentStageIndex > 0);
+      const oRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(shoe.orderId) as { data_json: string } | undefined;
+      if (oRow) {
+        const ord = JSON.parse(oRow.data_json) as Order;
+        this.saveOrder({
+          ...ord,
+          status: isOrderCompleted ? 'COMPLETED' : hasInProgress ? 'IN_PROGRESS' : 'OPEN',
+          recognizedAtMillis: isOrderCompleted ? (ord.recognizedAtMillis ?? now) : null,
+          updatedAt: now,
+        });
+      }
+
+      affectedQueueKeys.forEach((key) => this.recomputeAllStageQueues(key));
+
+      this.insertAuditLog(
+        actor,
+        'UPDATE_SHOE_STAGES',
+        'Shoe',
+        shoe.id,
+        `Tahapan ${shoe.queueCode || shoe.shoeCode} diperbarui (${finalAssignments.length} tahap)`,
+        { workOrderCode: shoe.shoeCode }
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  saveServiceTemplate(
+    actorId: string | undefined,
+    template: ServiceTemplate,
+    syncActiveRates = true
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    const activeStages = (template.stageConfigs ?? []).filter((s) => s.active);
+    if (!template.stageConfigs?.length || activeStages.length === 0) {
+      throw new QueueEngineError(400, 'INVALID_TEMPLATE', 'Template wajib memiliki minimal 1 tahapan aktif.');
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const seenCodes = new Set<string>();
+      const normalizedStages = template.stageConfigs.map((st, idx) => {
+        const rawBase = (st.stageCode || st.name)
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 48);
+        let baseCode = rawBase || `STAGE_${idx + 1}`;
+        while (seenCodes.has(baseCode)) {
+          baseCode = `${baseCode}_${idx + 1}`;
+        }
+        seenCodes.add(baseCode);
+        return {
+          ...st,
+          stageCode: baseCode,
+          name: st.name.trim() || `Tahap ${idx + 1}`,
+          description: st.description?.trim() ?? '',
+          orderIndex: idx,
+          tariffRp: Math.max(0, Number(st.tariffRp) || 0),
+          estimatedMinutes: Math.max(5, Number(st.estimatedMinutes) || 15),
+          requiredSkill: st.requiredSkill || template.code,
+        };
+      });
+
+      const nextTpl: ServiceTemplate = {
+        ...template,
+        version: (template.version ?? 1) + 1,
+        stageConfigs: normalizedStages,
+        updatedAt: now,
+      };
+      const nextTemplates = templates.some((t) => t.id === nextTpl.id)
+        ? templates.map((t) => (t.id === nextTpl.id ? nextTpl : t))
+        : [...templates, nextTpl];
+      this.setKv('templates', nextTemplates, now);
+
+      let syncedCount = 0;
+      if (syncActiveRates) {
+        const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        const technicians = this.getKv<Technician[]>('technicians', []);
+        const stageMap = new Map(normalizedStages.map((s) => [s.stageCode, s]));
+        this.getAllAssignments().forEach((asg) => {
+          if (asg.archived || asg.status === 'APPROVED' || asg.serviceCode !== nextTpl.code) return;
+          const matchedStage = stageMap.get(asg.stageCode);
+          if (!matchedStage) return;
+          const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
+          const effectiveWage =
+            techObj && (settings.wagePolicyMethod === 'TECHNICIAN_BASED' || settings.wagePolicyMethod === 'HYBRID')
+              ? this.computeTaskWage({ ...asg, wageSnapshotRp: matchedStage.tariffRp }, techObj).amountRp
+              : matchedStage.tariffRp;
+          const hasMultiSuffix = asg.stageName.includes(` (${asg.serviceName})`);
+          const nextStageName = hasMultiSuffix ? `${matchedStage.name} (${asg.serviceName})` : matchedStage.name;
+
+          this.saveAssignment({
+            ...asg,
+            stageName: nextStageName,
+            estimatedMinutes: matchedStage.estimatedMinutes,
+            wageSnapshotRp: effectiveWage,
+            requireQc: matchedStage.requireQc,
+            requirePhotoBefore: matchedStage.requirePhotoBefore,
+            requirePhotoProcess: matchedStage.requirePhotoProcess,
+            requirePhotoAfter: matchedStage.requirePhotoAfter,
+            updatedAt: now,
+          });
+          syncedCount += 1;
+        });
+      }
+
+      this.insertAuditLog(
+        actor,
+        'SAVE_SERVICE_TEMPLATE',
+        'ServiceTemplate',
+        nextTpl.id,
+        `Template ${nextTpl.name} v${nextTpl.version} disimpan (${normalizedStages.length} tahap${syncActiveRates ? `, ${syncedCount} tugas aktif tersinkron` : ''})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  syncActiveAssignmentRates(
+    actorId: string | undefined,
+    opts?: { reason?: string }
+  ): { updatedCount: number; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+      const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const technicians = this.getKv<Technician[]>('technicians', []);
+      const stageTariffByKey = new Map<string, number>();
+      templates.forEach((tpl) => {
+        tpl.stageConfigs.forEach((st) => {
+          stageTariffByKey.set(`${tpl.code}:${st.stageCode}`, Math.max(0, st.tariffRp));
+        });
+      });
+
+      let updatedCount = 0;
+      this.getAllAssignments().forEach((asg) => {
+        if (asg.archived || asg.status === 'APPROVED') return;
+        const baseStageTariff = stageTariffByKey.get(`${asg.serviceCode}:${asg.stageCode}`) ?? asg.wageSnapshotRp;
+        const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
+        let nextWage = baseStageTariff;
+        if (techObj) {
+          nextWage = this.computeTaskWage({ ...asg, wageSnapshotRp: baseStageTariff }, techObj).amountRp;
+        }
+        if (nextWage !== asg.wageSnapshotRp) {
+          this.saveAssignment({ ...asg, wageSnapshotRp: nextWage, updatedAt: now });
+          updatedCount += 1;
+        }
+      });
+
+      this.insertAuditLog(
+        actor,
+        'SYNC_ACTIVE_RATES',
+        'WorkAssignment',
+        'batch',
+        `Sinkronisasi tarif upah ke ${updatedCount} tugas aktif (${opts?.reason?.trim() || (settings.wagePolicyMethod ?? 'STAGE_BASED')})`
+      );
+      return { updatedCount, snapshot: this.getFullSnapshot() };
+    });
+  }
+
   addOrderPhotos(
     actorId: string | undefined,
     orderId: string,
@@ -3140,8 +4224,19 @@ export class ProductionQueueEngine {
     });
   }
 
-  loadDemoWorkshopData(actorId: string | undefined): ServerStateSnapshot {
+  loadDemoWorkshopData(actorId: string | undefined, forceOverwrite = false): ServerStateSnapshot {
     const actor = this.requireManager(actorId);
+    const existingOrderCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+    if (existingOrderCount > 0) {
+      if (actor.role !== 'OWNER' || !forceOverwrite) {
+        throw new QueueEngineError(
+          409,
+          'EXISTING_DATABASE_PROTECTED',
+          `Database sudah memiliki ${existingOrderCount} order aktif. Pembuatan data simulasi diblokir agar data produksi Anda tidak terhapus.`
+        );
+      }
+    }
+    this.createSafetyBackup('pre_demo_load');
     this.runTx(() => {
       this.db.exec(`
         DELETE FROM qc_inspections;
@@ -3378,11 +4473,1084 @@ export class ProductionQueueEngine {
     return this.getFullSnapshot();
   }
 
+  loadFullMonthSimulationData(
+    actorId: string | undefined,
+    opts?: { forceOverwrite?: boolean; days?: number }
+  ): {
+    snapshot: ServerStateSnapshot;
+    summary: {
+      daysSpan: number;
+      ordersCount: number;
+      shoesCount: number;
+      completedShoesCount: number;
+      activeQueueCount: number;
+      earningsCount: number;
+      opexCount: number;
+    };
+  } {
+    const actor = this.requireManager(actorId);
+    const forceOverwrite = Boolean(opts?.forceOverwrite);
+    const daysSpan = Math.min(60, Math.max(7, Math.round(opts?.days ?? 30)));
+    const existingOrderCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+    if (existingOrderCount > 0) {
+      if (actor.role !== 'OWNER' || !forceOverwrite) {
+        throw new QueueEngineError(
+          409,
+          'EXISTING_DATABASE_PROTECTED',
+          `Database sudah memiliki ${existingOrderCount} order aktif. Simulasi 1 bulan penuh diblokir agar data produksi Anda tidak terhapus.`
+        );
+      }
+    }
+
+    this.createSafetyBackup('pre_month_simulation');
+    const baseNow = Date.now();
+    const hour = 3_600_000;
+    const day = 86_400_000;
+    const dummyImg =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+    // Reset only operational tables & operational KV (preserve accounts, member_pins, master templates/technicians/settings)
+    this.runTx(() => {
+      this.db.exec(`
+        DELETE FROM qc_inspections;
+        DELETE FROM technician_earnings;
+        DELETE FROM production_stage_history;
+        DELETE FROM production_queue_overrides;
+        DELETE FROM notifications;
+        DELETE FROM production_audit_logs;
+        DELETE FROM work_assignments;
+        DELETE FROM shoes;
+        DELETE FROM orders;
+        DELETE FROM idempotency_keys;
+      `);
+      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(baseNow));
+      this.setKv('settings', { ...settings, orderSequence: 0, queueSequenceCounter: 0, updatedAt: baseNow }, baseNow);
+      this.setKv('inventoryMovements', [], baseNow);
+      this.setKv('pairInventoryUsage', [], baseNow);
+      this.setKv('paymentTransactions', [], baseNow);
+      this.setKv('holdRequests', [], baseNow);
+      this.setKv('reworkRecords', [], baseNow);
+      this.setKv('workPhotos', [], baseNow);
+      this.setKv('orderPhotos', [], baseNow);
+      this.setKv('payrolls', [], baseNow);
+      this.setKv('payrollPayments', [], baseNow);
+      this.setKv('adjustments', [], baseNow);
+      this.setKv('operatingExpenses', [], baseNow);
+      this.setKv('otherFinancialEntries', [], baseNow);
+      this.setKv('customers', [], baseNow);
+
+      const existingPartners = this.getKv<Partner[]>('partners', []);
+      if (existingPartners.length === 0) {
+        this.setKv(
+          'partners',
+          [
+            {
+              id: 'prt_sim_01',
+              partnerCode: 'MTR-001',
+              partnerName: 'SneakerHub Banjarbaru',
+              contactPerson: 'Fajar Hidayat',
+              phone: '081255001122',
+              address: 'Jl. A. Yani KM 34, Banjarbaru',
+              partnerType: 'RESELLER',
+              paymentTerms: 'Termin 14 Hari',
+              status: 'ACTIVE',
+              notes: 'Mitra reseller rutin mingguan',
+              pricingRules: [],
+              createdAt: baseNow - daysSpan * day,
+              updatedAt: baseNow - daysSpan * day,
+            },
+            {
+              id: 'prt_sim_02',
+              partnerCode: 'MTR-002',
+              partnerName: 'Outlet Sepatu Martapura',
+              contactPerson: 'Sari Wulandari',
+              phone: '081344556677',
+              address: 'Jl. Sekumpul Raya No. 18, Martapura',
+              partnerType: 'LAUNDRY_PARTNER',
+              paymentTerms: 'DP 50% + Pelunasan Ambil',
+              status: 'ACTIVE',
+              notes: 'Fokus deep clean & repaint',
+              pricingRules: [],
+              createdAt: baseNow - daysSpan * day,
+              updatedAt: baseNow - daysSpan * day,
+            },
+            {
+              id: 'prt_sim_03',
+              partnerCode: 'MTR-003',
+              partnerName: 'Komunitas Lari Kalsel',
+              contactPerson: 'Hendro Susilo',
+              phone: '085266778899',
+              address: 'Lapangan Murjani, Banjarbaru',
+              partnerType: 'COMMUNITY',
+              paymentTerms: 'Cash / QRIS Kolektif',
+              status: 'ACTIVE',
+              notes: 'Order sepatu lari pasca event',
+              pricingRules: [],
+              createdAt: baseNow - daysSpan * day,
+              updatedAt: baseNow - daysSpan * day,
+            },
+          ] satisfies Partner[],
+          baseNow
+        );
+      }
+    });
+
+    const retailCustomers = [
+      { name: 'Raka Pratama', phone: '081234509876' },
+      { name: 'Nadia Kusuma', phone: '081998877665' },
+      { name: 'Bagas Wijaya', phone: '085611223344' },
+      { name: 'Dewi Anggraini', phone: '081277889900' },
+      { name: 'Arif Rahman', phone: '085712345678' },
+      { name: 'Sinta Permata', phone: '082198765432' },
+      { name: 'Yoga Mahendra', phone: '081355667788' },
+      { name: 'Lestari Putri', phone: '085233445566' },
+      { name: 'Ilham Akbar', phone: '081290123456' },
+      { name: 'Maya Sari', phone: '087811223344' },
+      { name: 'Reza Pahlevi', phone: '081144556677' },
+      { name: 'Farhan Nugroho', phone: '082211009988' },
+    ];
+
+    const shoeTemplates: Array<() => NewShoeInput> = [
+      () => ({
+        brand: 'Nike',
+        model: 'Pegasus 40',
+        color: 'Putih/Biru',
+        material: 'Mesh',
+        serviceCode: 'DEEP_CLEAN',
+        initialConditionNotes: 'Noda lumpur di toebox & midsole',
+        serviceCatalogCode: 'DEEP_CLEAN_WHITE_MESH',
+        catalogDisplayName: 'Deep Clean - White Mesh',
+        financialCategory: 'DEEP_CLEANING',
+        posPriceRp: 80_000,
+        directMaterialCostRp: 14_000,
+        inventoryUsageQty: 0,
+      }),
+      () => ({
+        brand: 'Adidas',
+        model: 'Samba OG',
+        color: 'Hitam/Gum',
+        material: 'Suede & Leather',
+        serviceCode: 'REGLUE',
+        initialConditionNotes: 'Outsole depan renggang perlu buffing & bonding',
+        serviceCatalogCode: 'REGLUE_TOTAL',
+        catalogDisplayName: 'Reglue Total',
+        financialCategory: 'REPAIR_STRUCTURAL',
+        posPriceRp: 125_000,
+        directMaterialCostRp: 26_000,
+        inventoryUsageQty: 0,
+      }),
+      () => ({
+        brand: 'Vans',
+        model: 'Old Skool',
+        color: 'Hitam/Putih',
+        material: 'Canvas & Suede',
+        serviceCode: 'REPAINT',
+        initialConditionNotes: 'Warna canvas memudar perlu repaint ulang',
+        serviceCatalogCode: 'REPAINT_CANVAS',
+        catalogDisplayName: 'Repaint Canvas / Suede',
+        financialCategory: 'RESTORATION_RECOLORING',
+        posPriceRp: 150_000,
+        directMaterialCostRp: 32_000,
+        inventoryUsageQty: 0,
+      }),
+      () => ({
+        brand: 'Jordan',
+        model: '1 Low',
+        color: 'Putih/Merah',
+        material: 'Leather',
+        serviceCode: 'UNYELLOWING',
+        initialConditionNotes: 'Midsole menguning oksidasi',
+        serviceCatalogCode: 'UNYELLOWING',
+        catalogDisplayName: 'Unyellowing',
+        financialCategory: 'RESTORATION_RECOLORING',
+        posPriceRp: 90_000,
+        directMaterialCostRp: 22_000,
+        inventoryUsageQty: 0,
+      }),
+      () => ({
+        brand: 'Salomon',
+        model: 'XT-6',
+        color: 'Olive',
+        material: 'Synthetics',
+        serviceCode: 'SWAP_SOLE',
+        initialConditionNotes: 'Ganti tapak Vibram full',
+        serviceCatalogCode: 'CUSTOM_SOLE_VIBRAM',
+        catalogDisplayName: 'Custom Sole - Vibram',
+        financialCategory: 'REPAIR_STRUCTURAL',
+        posPriceRp: 450_000,
+        directMaterialCostRp: 210_000,
+        inventoryUsageQty: 1,
+      }),
+      () => ({
+        brand: 'New Balance',
+        model: '550',
+        color: 'Putih/Hijau',
+        material: 'Leather',
+        serviceCode: 'DEEP_CLEAN',
+        initialConditionNotes: 'Paket Deep Clean + Unyellowing midsole',
+        serviceCatalogCode: 'DEEP_CLEAN_STANDARD',
+        catalogDisplayName: 'Deep Clean + Unyellowing',
+        financialCategory: 'DEEP_CLEANING',
+        posPriceRp: 155_000,
+        directMaterialCostRp: 34_000,
+        inventoryUsageQty: 0,
+        services: [
+          {
+            serviceCatalogCode: 'DEEP_CLEAN_STANDARD',
+            catalogDisplayName: 'Deep Clean Standard',
+            serviceCode: 'DEEP_CLEAN',
+            financialCategory: 'DEEP_CLEANING',
+            posPriceRp: 70_000,
+            directMaterialCostRp: 12_000,
+            inventoryUsageQty: 0,
+          },
+          {
+            serviceCatalogCode: 'UNYELLOWING',
+            catalogDisplayName: 'Unyellowing Midsole',
+            serviceCode: 'UNYELLOWING',
+            financialCategory: 'RESTORATION_RECOLORING',
+            posPriceRp: 85_000,
+            directMaterialCostRp: 22_000,
+            inventoryUsageQty: 0,
+          },
+        ],
+      }),
+    ];
+
+    const partnerSeeds = this.getKv<Partner[]>('partners', []);
+    const techAccountMap: Record<ServiceCode, { accountId: string; techId: string }> = {
+      REGLUE: { accountId: 'acc_tek_01', techId: 'tech_01' },
+      SWAP_SOLE: { accountId: 'acc_tek_01', techId: 'tech_01' },
+      DEEP_CLEAN: { accountId: 'acc_tek_02', techId: 'tech_02' },
+      REPAINT: { accountId: 'acc_tek_03', techId: 'tech_03' },
+      UNYELLOWING: { accountId: 'acc_tek_04', techId: 'tech_04' },
+    };
+
+    const paymentMethods = ['QRIS', 'Transfer Bank', 'Tunai'] as const;
+    const sources = ['POS_COUNTER', 'WHATSAPP', 'RESELLER'] as const;
+
+    const getAssignmentsForShoe = (shoeId: string): WorkAssignment[] =>
+      (
+        this.db
+          .prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? ORDER BY stage_order ASC')
+          .all(shoeId) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+    const orderDateOverrideMap = new Map<string, number>();
+    const shoeCompletionTimeMap = new Map<string, number>();
+    const assignmentTimeMap = new Map<string, { claimed: number; started: number; completed: number; approved: number }>();
+
+    const completeAssignmentFast = (asg: WorkAssignment, doneAtMillis: number, rejectOnce = false) => {
+      const handler = techAccountMap[asg.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
+      this.claimStageTask({ actorId: handler.accountId, assignmentId: asg.id, technicianId: handler.techId });
+      this.startStageTask({ actorId: handler.accountId, assignmentId: asg.id });
+      if (asg.requirePhotoBefore) {
+        this.uploadWorkPhoto({
+          actorId: handler.accountId,
+          assignmentId: asg.id,
+          photoType: 'BEFORE',
+          imageDataUrl: dummyImg,
+          fileSizeBytes: 128,
+        });
+      }
+      if (asg.requirePhotoProcess) {
+        this.uploadWorkPhoto({
+          actorId: handler.accountId,
+          assignmentId: asg.id,
+          photoType: 'PROCESS',
+          imageDataUrl: dummyImg,
+          fileSizeBytes: 128,
+        });
+      }
+      if (asg.requirePhotoAfter) {
+        this.uploadWorkPhoto({
+          actorId: handler.accountId,
+          assignmentId: asg.id,
+          photoType: 'AFTER',
+          imageDataUrl: dummyImg,
+          fileSizeBytes: 128,
+        });
+      }
+      this.completeStageTask({
+        actorId: handler.accountId,
+        assignmentId: asg.id,
+        workNotes: `Pengerjaan ${asg.stageName} selesai sesuai SOP.`,
+      });
+      if (rejectOnce) {
+        this.qcDecision({
+          actorId: actor.id,
+          assignmentId: asg.id,
+          approved: false,
+          rejectionReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
+          defectCategory: 'WORKMANSHIP',
+          additionalMaterialCostRp: 5_000,
+          additionalLaborCostRp: 5_000,
+        });
+        this.startStageTask({ actorId: handler.accountId, assignmentId: asg.id });
+        this.completeStageTask({
+          actorId: handler.accountId,
+          assignmentId: asg.id,
+          workNotes: `Perbaikan rework ${asg.stageName} tuntas & rapi.`,
+        });
+      }
+      if (asg.requireQc) {
+        this.qcDecision({
+          actorId: actor.id,
+          assignmentId: asg.id,
+          approved: true,
+          notes: `QC ${asg.stageName} lolos standar ReShoes`,
+        });
+      }
+      assignmentTimeMap.set(asg.id, {
+        claimed: doneAtMillis - 45 * 60_000,
+        started: doneAtMillis - 40 * 60_000,
+        completed: doneAtMillis - 10 * 60_000,
+        approved: doneAtMillis,
+      });
+    };
+
+    const holdTargetShoeIds: string[] = [];
+    const settlementPlan: Array<{ orderId: string; remainingRp: number; method: string; paidAtMillis: number }> = [];
+    const historicalShoeJobs: Array<{
+      orderId: string;
+      shoe: Shoe;
+      completionTime: number;
+      rejectFirstStage: boolean;
+    }> = [];
+
+    const flushHistoricalCompletions = () => {
+      if (historicalShoeJobs.length === 0) return;
+      this.runTx(() => {
+        const technicians = this.getKv<Technician[]>('technicians', []);
+        const reworkList = this.getKv<ReworkRecord[]>('reworkRecords', []);
+        const insertQcStmt = this.db.prepare(
+          'INSERT INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)'
+        );
+        const insertEarnStmt = this.db.prepare(
+          'INSERT OR IGNORE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+        );
+
+        const completedOrderIds = new Set<string>();
+        historicalShoeJobs.forEach(({ orderId, shoe, completionTime, rejectFirstStage }) => {
+          completedOrderIds.add(orderId);
+          const stages = getAssignmentsForShoe(shoe.id);
+          stages.forEach((asg, stIdx) => {
+            const stageDoneTime = completionTime - (stages.length - 1 - stIdx) * 3 * hour;
+            const handler = techAccountMap[asg.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
+            const techObj = technicians.find((t) => t.id === handler.techId);
+            const techName = techObj?.name ?? 'Teknisi';
+            const wageInfo = this.computeTaskWage(asg, techObj);
+            const rejectOnce = rejectFirstStage && stIdx === 0;
+
+            if (rejectOnce) {
+              const rejAt = stageDoneTime - 2 * hour;
+              const rejQc: QcInspection = {
+                id: generateId('qc'),
+                assignmentId: asg.id,
+                shoeId: asg.shoeId,
+                shoeCode: asg.shoeCode,
+                serviceName: asg.serviceName,
+                stageName: asg.stageName,
+                technicianId: handler.techId,
+                technicianName: techName,
+                inspectorId: actor.id,
+                inspectorName: actor.displayName,
+                result: 'REJECTED',
+                notes: null,
+                rejectionReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
+                createdAt: rejAt,
+              };
+              insertQcStmt.run(rejQc.id, rejQc.assignmentId, rejQc.shoeId, rejQc.createdAt, JSON.stringify(rejQc));
+              reworkList.unshift({
+                id: generateId('rwk'),
+                shoeId: shoe.id,
+                shoeCode: shoe.shoeCode,
+                orderId: shoe.orderId,
+                originalServiceName: asg.serviceName,
+                originalTechnicianId: handler.techId,
+                originalTechnicianName: techName,
+                reworkReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
+                defectCategory: 'WORKMANSHIP',
+                responsibleTechnicianId: handler.techId,
+                responsibleTechnicianName: techName,
+                additionalMaterialCostRp: 5_000,
+                additionalLaborCostRp: 5_000,
+                reworkDateMillis: rejAt,
+                inspectorId: actor.id,
+                inspectorName: actor.displayName,
+                createdAt: rejAt,
+              });
+            }
+
+            const qcRecord: QcInspection = {
+              id: generateId('qc'),
+              assignmentId: asg.id,
+              shoeId: asg.shoeId,
+              shoeCode: asg.shoeCode,
+              serviceName: asg.serviceName,
+              stageName: asg.stageName,
+              technicianId: handler.techId,
+              technicianName: techName,
+              inspectorId: actor.id,
+              inspectorName: asg.requireQc ? actor.displayName : 'Auto QC SOP',
+              result: 'APPROVED',
+              notes: asg.requireQc ? `QC ${asg.stageName} lolos standar ReShoes` : 'Auto-approved (tahap non-QC)',
+              rejectionReason: null,
+              createdAt: stageDoneTime,
+            };
+            insertQcStmt.run(qcRecord.id, qcRecord.assignmentId, qcRecord.shoeId, qcRecord.createdAt, JSON.stringify(qcRecord));
+
+            const pm = currentPeriodMonth(stageDoneTime);
+            const earningRecord: TechnicianEarning = {
+              id: generateId('earn'),
+              technicianId: handler.techId,
+              technicianName: techName,
+              technicianLevel: wageInfo.level,
+              wageMethod: wageInfo.method,
+              wageRateSnapshotRp: wageInfo.rateSnapshotRp,
+              approvalStatus: 'APPROVED',
+              assignmentId: asg.id,
+              shoeId: asg.shoeId,
+              shoeCode: asg.shoeCode,
+              serviceName: asg.serviceName,
+              stageName: asg.stageName,
+              amountRp: wageInfo.amountRp,
+              periodMonth: pm,
+              payrollId: null,
+              paidStatus: 'UNPAID',
+              earnedAtMillis: stageDoneTime,
+              createdAt: stageDoneTime,
+            };
+            insertEarnStmt.run(
+              earningRecord.id,
+              earningRecord.assignmentId,
+              earningRecord.technicianId,
+              earningRecord.periodMonth,
+              earningRecord.createdAt,
+              JSON.stringify(earningRecord)
+            );
+
+            const claimedAt = stageDoneTime - 45 * 60_000;
+            const startedAt = stageDoneTime - 40 * 60_000;
+            const completedAt = stageDoneTime - 10 * 60_000;
+            this.saveAssignment({
+              ...asg,
+              status: 'APPROVED',
+              technicianId: handler.techId,
+              technicianName: techName,
+              assignedToAccountId: handler.accountId,
+              wageSnapshotRp: wageInfo.amountRp,
+              workNotes: `Pengerjaan ${asg.stageName} selesai sesuai SOP.`,
+              reworkCount: rejectOnce ? 1 : 0,
+              claimedAtMillis: claimedAt,
+              startedAtMillis: startedAt,
+              completedAtMillis: completedAt,
+              approvedAtMillis: stageDoneTime,
+              updatedAt: stageDoneTime,
+            });
+            assignmentTimeMap.set(asg.id, {
+              claimed: claimedAt,
+              started: startedAt,
+              completed: completedAt,
+              approved: stageDoneTime,
+            });
+          });
+
+          this.saveShoe({
+            ...shoe,
+            status: 'COMPLETED',
+            queueStatus: 'COMPLETED',
+            currentStageIndex: stages.length,
+            totalStages: stages.length,
+            recognizedRevenueAtMillis: completionTime,
+            updatedAt: completionTime,
+          });
+        });
+
+        this.setKv('reworkRecords', reworkList, baseNow);
+
+        const allHistOrders = (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).map(
+          (r) => JSON.parse(r.data_json) as Order
+        );
+        allHistOrders.forEach((o) => {
+          if (completedOrderIds.has(o.id)) {
+            const cAt = orderDateOverrideMap.get(o.id) ?? o.createdAt;
+            this.saveOrder({
+              ...o,
+              status: 'COMPLETED',
+              recognizedAtMillis: cAt + 26 * hour,
+              updatedAt: cAt + 26 * hour,
+            });
+          }
+        });
+      });
+      this.recomputeAllStageQueues();
+    };
+
+    // Phase 1: Historical days (daysSpan - 1 down to 4) -> completed orders
+    let orderIdx = 0;
+    let flushedHistorical = false;
+    for (let dayOffset = daysSpan - 1; dayOffset >= 0; dayOffset -= 1) {
+      if (dayOffset <= 3 && !flushedHistorical) {
+        flushHistoricalCompletions();
+        flushedHistorical = true;
+      }
+      const dayTs = baseNow - dayOffset * day;
+      const dayOfWeek = new Date(dayTs).getDay();
+      // 1 order on slower weekdays, 2 orders on busy days / weekends / final days
+      const ordersToday = dayOffset <= 2 ? 2 : dayOfWeek === 5 || dayOfWeek === 6 || dayOffset % 3 === 0 ? 2 : 1;
+
+      for (let slot = 0; slot < ordersToday; slot += 1) {
+        orderIdx += 1;
+        const createdMillis = dayTs - (slot === 0 ? 5 * hour : 2 * hour);
+        const isPartnerOrder = orderIdx % 5 === 0 && partnerSeeds.length > 0;
+        const partner = isPartnerOrder ? partnerSeeds[(orderIdx / 5) % partnerSeeds.length] : undefined;
+        const customer = retailCustomers[orderIdx % retailCustomers.length];
+
+        const pairsCount = dayOffset <= 3 ? 1 : orderIdx % 4 === 0 ? 2 : 1;
+        const shoes: NewShoeInput[] = [];
+        if (dayOffset === 3 && slot === 0) {
+          shoes.push(shoeTemplates[1]()); // REGLUE (stage 1 BONDING has requireQc: true -> PENDING_QC showcase)
+        } else if (dayOffset === 3 && slot === 1) {
+          shoes.push(shoeTemplates[2]()); // REPAINT (stage 0 PREPARATION has requireQc: true -> REWORK showcase)
+        } else if (dayOffset === 2 && slot === 0) {
+          shoes.push(shoeTemplates[4]()); // SWAP_SOLE (HOLD showcase)
+        } else if (dayOffset === 2 && slot === 1) {
+          shoes.push(shoeTemplates[3]()); // UNYELLOWING (IN_PROGRESS showcase)
+        } else {
+          for (let p = 0; p < pairsCount; p += 1) {
+            const tplFn = shoeTemplates[(orderIdx + p) % shoeTemplates.length];
+            shoes.push(tplFn());
+          }
+        }
+
+        const subtotal = shoes.reduce(
+          (s, sh) => s + (sh.services ? sh.services.reduce((a, l) => a + l.posPriceRp, 0) : sh.posPriceRp),
+          0
+        );
+        const expressFeeRp = orderIdx % 7 === 0 ? 35_000 : 0;
+        const deliveryFeeRp = orderIdx % 6 === 0 ? 15_000 : 0;
+        const discountRp = isPartnerOrder ? Math.round(subtotal * 0.1) : orderIdx % 9 === 0 ? 15_000 : 0;
+        const totalBill = Math.max(0, subtotal + expressFeeRp + deliveryFeeRp - discountRp);
+        const method = paymentMethods[orderIdx % paymentMethods.length];
+
+        // Leave ~3 unpaid/DP completed orders for realistic AR aging, rest DP 50% or 100% paid
+        const leaveReceivable = (dayOffset === 24 || dayOffset === 14 || dayOffset === 5) && slot === 0;
+        const initialPaid = leaveReceivable
+          ? Math.round(totalBill * 0.5)
+          : dayOffset >= 4
+            ? Math.round(totalBill * 0.5)
+            : orderIdx % 2 === 0
+              ? totalBill
+              : Math.round(totalBill * 0.5);
+
+        const deadlineDays = expressFeeRp > 0 ? 1 : isPartnerOrder ? 4 : 3;
+        const created = this.createOrderWithShoes(actor.id, {
+          customerName: partner ? partner.partnerName : customer.name,
+          customerPhone: partner ? partner.phone : customer.phone,
+          notes: partner
+            ? `Batch Mitra ${partner.partnerName} (${pairsCount} pasang)`
+            : `Order simulasi harian ke-${orderIdx}`,
+          deadlineDays,
+          createdAtOverride: createdMillis,
+          shoes,
+          billing: {
+            entityType: partner ? 'PARTNER' : 'CUSTOMER',
+            partnerId: partner?.id ?? null,
+            expressFeeRp,
+            deliveryFeeRp,
+            discountRp,
+            amountPaidRp: initialPaid,
+            paymentMethod: method,
+            orderSource: partner ? 'B2B' : sources[orderIdx % sources.length],
+          },
+        });
+        orderDateOverrideMap.set(created.order.id, createdMillis);
+
+        const orderShoes = created.snapshot.shoes
+          .filter((s) => s.orderId === created.order.id)
+          .sort((a, b) => (a.globalQueueSeq ?? 0) - (b.globalQueueSeq ?? 0));
+
+        if (dayOffset >= 4) {
+          const completionTime = Math.min(baseNow - 2 * hour, createdMillis + 28 * hour);
+          orderShoes.forEach((sh, shIdx) => {
+            const shCompletion = completionTime + shIdx * 2 * hour;
+            shoeCompletionTimeMap.set(sh.id, shCompletion);
+            historicalShoeJobs.push({
+              orderId: created.order.id,
+              shoe: sh,
+              completionTime: shCompletion,
+              rejectFirstStage: (orderIdx === 12 || orderIdx === 21) && shIdx === 0,
+            });
+          });
+          if (!leaveReceivable && totalBill > initialPaid) {
+            settlementPlan.push({
+              orderId: created.order.id,
+              remainingRp: totalBill - initialPaid,
+              method,
+              paidAtMillis: completionTime + hour,
+            });
+          }
+        } else if (dayOffset === 2 || dayOffset === 3) {
+          // In-progress, PENDING_QC, REWORK, HOLD showcase
+          orderShoes.forEach((sh, shIdx) => {
+            const stages = getAssignmentsForShoe(sh.id);
+            const firstStage = stages[0];
+            if (!firstStage) return;
+            const handler = techAccountMap[firstStage.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
+            if (dayOffset === 3 && slot === 0 && shIdx === 0) {
+              // Complete stage 0 + leave stage 1 PENDING_QC
+              completeAssignmentFast(firstStage, createdMillis + 6 * hour, false);
+              const refreshed = getAssignmentsForShoe(sh.id).find((a) => a.stageOrder === 1);
+              if (refreshed) {
+                this.claimStageTask({ actorId: handler.accountId, assignmentId: refreshed.id, technicianId: handler.techId });
+                this.startStageTask({ actorId: handler.accountId, assignmentId: refreshed.id });
+                if (refreshed.requirePhotoBefore) {
+                  this.uploadWorkPhoto({
+                    actorId: handler.accountId,
+                    assignmentId: refreshed.id,
+                    photoType: 'BEFORE',
+                    imageDataUrl: dummyImg,
+                    fileSizeBytes: 128,
+                  });
+                }
+                if (refreshed.requirePhotoProcess) {
+                  this.uploadWorkPhoto({
+                    actorId: handler.accountId,
+                    assignmentId: refreshed.id,
+                    photoType: 'PROCESS',
+                    imageDataUrl: dummyImg,
+                    fileSizeBytes: 128,
+                  });
+                }
+                if (refreshed.requirePhotoAfter) {
+                  this.uploadWorkPhoto({
+                    actorId: handler.accountId,
+                    assignmentId: refreshed.id,
+                    photoType: 'AFTER',
+                    imageDataUrl: dummyImg,
+                    fileSizeBytes: 128,
+                  });
+                }
+                this.completeStageTask({
+                  actorId: handler.accountId,
+                  assignmentId: refreshed.id,
+                  workNotes: 'Siap diperiksa QC Inspector.',
+                });
+              }
+            } else if (dayOffset === 3 && slot === 1 && shIdx === 0) {
+              // Active REWORK stage
+              this.claimStageTask({ actorId: handler.accountId, assignmentId: firstStage.id, technicianId: handler.techId });
+              this.startStageTask({ actorId: handler.accountId, assignmentId: firstStage.id });
+              if (firstStage.requirePhotoBefore) {
+                this.uploadWorkPhoto({
+                  actorId: handler.accountId,
+                  assignmentId: firstStage.id,
+                  photoType: 'BEFORE',
+                  imageDataUrl: dummyImg,
+                  fileSizeBytes: 128,
+                });
+              }
+              if (firstStage.requirePhotoProcess) {
+                this.uploadWorkPhoto({
+                  actorId: handler.accountId,
+                  assignmentId: firstStage.id,
+                  photoType: 'PROCESS',
+                  imageDataUrl: dummyImg,
+                  fileSizeBytes: 128,
+                });
+              }
+              if (firstStage.requirePhotoAfter) {
+                this.uploadWorkPhoto({
+                  actorId: handler.accountId,
+                  assignmentId: firstStage.id,
+                  photoType: 'AFTER',
+                  imageDataUrl: dummyImg,
+                  fileSizeBytes: 128,
+                });
+              }
+              this.completeStageTask({
+                actorId: handler.accountId,
+                assignmentId: firstStage.id,
+                workNotes: 'Percobaan pertama sebelum pengecekan QC.',
+              });
+              this.qcDecision({
+                actorId: actor.id,
+                assignmentId: firstStage.id,
+                approved: false,
+                rejectionReason: 'Midsole bagian tumit masih perlu pembersihan ulang',
+                defectCategory: 'WORKMANSHIP',
+              });
+            } else if (dayOffset === 2 && slot === 0 && shIdx === 0) {
+              // Put on HOLD
+              this.supervisorHoldRelease({
+                actorId: actor.id,
+                shoeId: sh.id,
+                queueStatus: 'HOLD',
+                reason: 'Menunggu konfirmasi customer penggantian insole',
+              });
+              holdTargetShoeIds.push(sh.id);
+            } else if (dayOffset === 2 && slot === 1 && shIdx === 0) {
+              // Actively IN_PROGRESS by technician + create 1 pending hold request on second pair if present
+              this.claimStageTask({ actorId: handler.accountId, assignmentId: firstStage.id, technicianId: handler.techId });
+              this.startStageTask({ actorId: handler.accountId, assignmentId: firstStage.id });
+            }
+          });
+        }
+        // dayOffset 1 & 0 remain READY/WAITING in active FIFO queue!
+      }
+    }
+
+    if (!flushedHistorical) {
+      flushHistoricalCompletions();
+    }
+
+    // Apply settlement payments for historical completed orders
+    settlementPlan.forEach((p) => {
+      this.recordPosPayment(actor.id, p.orderId, p.remainingRp, p.method, 'Pelunasan saat pengambilan sepatu');
+    });
+
+    // Backdate historical timestamps consistently so 30-day charts, AR aging & technician KPIs reflect the full month
+    this.runTx(() => {
+      const settlementTimeByOrder = new Map(settlementPlan.map((p) => [p.orderId, p.paidAtMillis]));
+      const allOrders = (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).map(
+        (r) => JSON.parse(r.data_json) as Order
+      );
+      allOrders.forEach((o) => {
+        const createdAt = orderDateOverrideMap.get(o.id) ?? o.createdAt;
+        const settledAt = settlementTimeByOrder.get(o.id);
+        this.saveOrder({
+          ...o,
+          createdAt,
+          recognizedAtMillis: o.status === 'COMPLETED' ? (settledAt ?? createdAt + 26 * hour) : o.recognizedAtMillis,
+          updatedAt: o.status === 'COMPLETED' ? (settledAt ?? createdAt + 26 * hour) : o.updatedAt,
+        });
+      });
+
+      const allShoes = this.getAllShoes();
+      allShoes.forEach((sh) => {
+        const doneAt = shoeCompletionTimeMap.get(sh.id);
+        if (doneAt) {
+          this.saveShoe({
+            ...sh,
+            recognizedRevenueAtMillis: doneAt,
+            updatedAt: doneAt,
+          });
+        }
+      });
+
+      const asgToTime = new Map<string, number>();
+      this.getAllAssignments().forEach((asg) => {
+        const tm = assignmentTimeMap.get(asg.id);
+        if (tm) {
+          asgToTime.set(asg.id, tm.approved);
+          this.saveAssignment({
+            ...asg,
+            claimedAtMillis: tm.claimed,
+            startedAtMillis: tm.started,
+            completedAtMillis: tm.completed,
+            approvedAtMillis: tm.approved,
+            updatedAt: tm.approved,
+          });
+        }
+      });
+
+      const earningRows = this.db.prepare('SELECT id, data_json FROM technician_earnings').all() as Array<{
+        id: string;
+        data_json: string;
+      }>;
+      const updateEarningStmt = this.db.prepare(
+        'UPDATE technician_earnings SET period_month = ?, created_at = ?, data_json = ? WHERE id = ?'
+      );
+      earningRows.forEach((r) => {
+        const e = JSON.parse(r.data_json) as TechnicianEarning;
+        const t = asgToTime.get(e.assignmentId) ?? e.earnedAtMillis;
+        const pm = currentPeriodMonth(t);
+        updateEarningStmt.run(pm, t, JSON.stringify({ ...e, earnedAtMillis: t, createdAt: t, periodMonth: pm }), r.id);
+      });
+
+      const qcRows = this.db.prepare('SELECT id, data_json FROM qc_inspections').all() as Array<{
+        id: string;
+        data_json: string;
+      }>;
+      const updateQcStmt = this.db.prepare('UPDATE qc_inspections SET created_at = ?, data_json = ? WHERE id = ?');
+      qcRows.forEach((r) => {
+        const q = JSON.parse(r.data_json) as QcInspection;
+        const t = asgToTime.get(q.assignmentId) ?? q.createdAt;
+        updateQcStmt.run(t, JSON.stringify({ ...q, createdAt: t }), r.id);
+      });
+
+      const ptx = this.getKv<PaymentTransaction[]>('paymentTransactions', []).map((tx) => {
+        const orderCreated = orderDateOverrideMap.get(tx.orderId);
+        const settledAt = settlementTimeByOrder.get(tx.orderId);
+        const targetTs = tx.transactionType === 'PAYMENT' && settledAt ? settledAt : (orderCreated ?? tx.paymentDateMillis);
+        return {
+          ...tx,
+          paymentDateMillis: targetTs,
+          createdAt: targetTs,
+        };
+      });
+      this.setKv('paymentTransactions', ptx, baseNow);
+
+      // Seed 8 realistic OPEX records spread across the 30-day window
+      const opexSeed: OperatingExpense[] = [
+        {
+          id: 'opex_m1',
+          expenseDateMillis: baseNow - 28 * day,
+          categoryCode: 'RENT_UTILITIES',
+          categoryName: 'Sewa & Utilitas',
+          title: 'Sewa Tempat Workshop Bulanan',
+          description: 'Sewa ruko operasional ReShoes Banjarbaru',
+          amountRp: 2_250_000,
+          paymentMethod: 'Transfer Bank',
+          vendorName: 'Bpk. Ahmad (Pemilik Ruko)',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 28 * day,
+          updatedAt: baseNow - 28 * day,
+        },
+        {
+          id: 'opex_m2',
+          expenseDateMillis: baseNow - 24 * day,
+          categoryCode: 'RENT_UTILITIES',
+          categoryName: 'Sewa & Utilitas',
+          title: 'Listrik, Air & Internet Fiber',
+          description: 'Tagihan utilitas workshop & WiFi kasir',
+          amountRp: 485_000,
+          paymentMethod: 'Transfer Bank',
+          vendorName: 'PLN, PDAM & IndiHome',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 24 * day,
+          updatedAt: baseNow - 24 * day,
+        },
+        {
+          id: 'opex_m3',
+          expenseDateMillis: baseNow - 20 * day,
+          categoryCode: 'PACKAGING_CONSUMABLES',
+          categoryName: 'Packaging & Perlengkapan',
+          title: 'Restock Paper Bag, Silica Gel & Wrap',
+          description: 'Perlengkapan serah terima 1 bulan',
+          amountRp: 240_000,
+          paymentMethod: 'QRIS',
+          vendorName: 'Toko Kemasan Borneo',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 20 * day,
+          updatedAt: baseNow - 20 * day,
+        },
+        {
+          id: 'opex_m4',
+          expenseDateMillis: baseNow - 16 * day,
+          categoryCode: 'MARKETING_PROMO',
+          categoryName: 'Marketing & Promosi',
+          title: 'Iklan Instagram & Promo Banjarbaru',
+          description: 'Kampanye Ads area Banjarbaru & Martapura',
+          amountRp: 350_000,
+          paymentMethod: 'Transfer Bank',
+          vendorName: 'Meta Ads',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 16 * day,
+          updatedAt: baseNow - 16 * day,
+        },
+        {
+          id: 'opex_m5',
+          expenseDateMillis: baseNow - 12 * day,
+          categoryCode: 'EQUIPMENT_MAINTENANCE',
+          categoryName: 'Pemeliharaan Peralatan',
+          title: 'Servis Mesin Press & Pengering UV',
+          description: 'Kalibrasi suhu UV box & karet press sol',
+          amountRp: 175_000,
+          paymentMethod: 'Tunai',
+          vendorName: 'Teknisi Mesin Banua',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 12 * day,
+          updatedAt: baseNow - 12 * day,
+        },
+        {
+          id: 'opex_m6',
+          expenseDateMillis: baseNow - 8 * day,
+          categoryCode: 'DELIVERY_TRANSPORT',
+          categoryName: 'Transportasi & Antar-Jemput',
+          title: 'BBM & Kurir Antar-Jemput Pelanggan',
+          description: 'Operasional pickup & delivery radius kota',
+          amountRp: 160_000,
+          paymentMethod: 'Tunai',
+          vendorName: 'Operasional Kurir',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 8 * day,
+          updatedAt: baseNow - 8 * day,
+        },
+        {
+          id: 'opex_m7',
+          expenseDateMillis: baseNow - 3 * day,
+          categoryCode: 'PACKAGING_CONSUMABLES',
+          categoryName: 'Packaging & Perlengkapan',
+          title: 'Sikat Suede, Lap Microfiber & Primer',
+          description: 'Penambahan consumable workshop tengah bulan',
+          amountRp: 195_000,
+          paymentMethod: 'QRIS',
+          vendorName: 'Supplier Care Jaya',
+          status: 'APPROVED',
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          approvedById: actor.id,
+          createdAt: baseNow - 3 * day,
+          updatedAt: baseNow - 3 * day,
+        },
+        {
+          id: 'opex_m8',
+          expenseDateMillis: baseNow - day,
+          categoryCode: 'ADMIN_OFFICE',
+          categoryName: 'Administrasi & Kantor',
+          title: 'Kertas Thermal & Tinta Nota POS',
+          description: 'Menunggu approval Owner',
+          amountRp: 85_000,
+          paymentMethod: 'Tunai',
+          vendorName: 'ATK Martapura',
+          status: 'DRAFT',
+          createdById: 'acc_admin',
+          createdByName: 'Admin Workshop & QC',
+          approvedById: null,
+          createdAt: baseNow - day,
+          updatedAt: baseNow - day,
+        },
+      ];
+      this.setKv('operatingExpenses', opexSeed, baseNow);
+
+      const otherEntries: OtherFinancialEntry[] = [
+        {
+          id: 'oth_m1',
+          entryDateMillis: baseNow - 15 * day,
+          entryType: 'OTHER_INCOME',
+          title: 'Penjualan Tali Sepatu & Foam Cleaner Botol',
+          notes: 'Penjualan aksesoris retail di konter kasir',
+          amountRp: 275_000,
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          createdAt: baseNow - 15 * day,
+        },
+        {
+          id: 'oth_m2',
+          entryDateMillis: baseNow - 5 * day,
+          entryType: 'TAX_EXPENSE',
+          title: 'PPh Final UMKM 0.5% (Simulasi Bulanan)',
+          notes: 'Estimasi pajak bulanan',
+          amountRp: 45_000,
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          createdAt: baseNow - 5 * day,
+        },
+      ];
+      this.setKv('otherFinancialEntries', otherEntries, baseNow);
+
+      if (holdTargetShoeIds.length > 0) {
+        const heldShoe = allShoes.find((s) => s.id === holdTargetShoeIds[0]);
+        if (heldShoe) {
+          this.setKv(
+            'holdRequests',
+            [
+              {
+                id: 'hreq_sim_01',
+                shoeId: heldShoe.id,
+                shoeCode: heldShoe.shoeCode,
+                orderId: heldShoe.orderId,
+                orderNumber: heldShoe.orderNumber,
+                technicianId: 'tech_01',
+                technicianName: 'Andi',
+                requestedByAccountId: 'acc_tek_01',
+                reason: 'Menunggu konfirmasi customer penggantian insole',
+                requestedDurationMinutes: 120,
+                status: 'APPROVED',
+                reviewedById: actor.id,
+                reviewedByName: actor.displayName,
+                reviewNotes: 'Disetujui sampai customer balas WA',
+                reviewedAt: baseNow - day,
+                releasedAt: null,
+                createdAt: baseNow - 2 * day,
+                updatedAt: baseNow - day,
+              } as HoldRequest,
+            ],
+            baseNow
+          );
+        }
+      }
+    });
+
+    // Generate payroll slips for each period month that has earnings & record 1 sample payment
+    const distinctMonths = Array.from(
+      new Set(
+        (
+          this.db.prepare('SELECT DISTINCT period_month FROM technician_earnings').all() as Array<{ period_month: string }>
+        ).map((r) => r.period_month)
+      )
+    ).sort();
+    distinctMonths.forEach((pm) => {
+      this.generateMonthlyPayroll(actor.id, pm);
+    });
+    const generatedPayrolls = this.getKv<Payroll[]>('payrolls', []);
+    if (generatedPayrolls.length > 0) {
+      const firstPay = generatedPayrolls[0];
+      if (firstPay.outstandingRp > 0) {
+        this.recordPayrollPayment(actor.id, {
+          payrollId: firstPay.id,
+          amountRp: Math.round(firstPay.outstandingRp * 0.5),
+          method: 'Transfer Bank',
+          referenceNote: 'Pembayaran bertahap gaji teknisi (simulasi)',
+        });
+      }
+    }
+
+    this.recomputeAllStageQueues();
+    this.insertAuditLog(
+      actor,
+      'LOAD_MONTH_SIMULATION',
+      'System',
+      'simulation_30d',
+      `${APP_ROLE_LABELS[actor.role]} memuat simulasi penuh ${daysSpan} hari`
+    );
+
+    const snapshot = this.getFullSnapshot();
+    const completedShoesCount = snapshot.shoes.filter((s) => s.status === 'COMPLETED').length;
+    const activeQueueCount = snapshot.shoes.filter(
+      (s) => !s.archived && s.status !== 'COMPLETED' && s.status !== 'ARCHIVED'
+    ).length;
+
+    return {
+      snapshot,
+      summary: {
+        daysSpan,
+        ordersCount: snapshot.orders.length,
+        shoesCount: snapshot.shoes.length,
+        completedShoesCount,
+        activeQueueCount,
+        earningsCount: snapshot.earnings.length,
+        opexCount: snapshot.operatingExpenses.length,
+      },
+    };
+  }
+
   clearAllOperationalData(actorId: string | undefined): ServerStateSnapshot {
     const actor = this.requireManager(actorId);
     if (actor.role !== 'OWNER') {
       throw new QueueEngineError(403, 'OWNER_ONLY', 'Hanya Owner yang dapat mereset seluruh data transaksi.');
     }
+    this.createSafetyBackup('pre_clear_operational');
     return this.runTx(() => {
       this.db.exec(`
         DELETE FROM qc_inspections;
@@ -3649,6 +5817,265 @@ export class ProductionQueueEngine {
         batchId,
         `Reset operasional ${completedOrderIds.size} order selesai (data keuangan tetap utuh)`
       );
+      return this.getFullSnapshot();
+    });
+  }
+
+  getDatabasePersistenceInfo(actorId: string | undefined): {
+    engine: string;
+    schemaVersion: number;
+    persistentFile: boolean;
+    backupsCount: number;
+    lastBackupAt: number | null;
+    counts: {
+      orders: number;
+      shoes: number;
+      assignments: number;
+      customers: number;
+      earnings: number;
+    };
+  } {
+    this.requireManager(actorId);
+    const backupDir = this.getBackupDir();
+    let backupsCount = 0;
+    let lastBackupAt: number | null = null;
+    if (backupDir && fs.existsSync(backupDir)) {
+      const files = fs
+        .readdirSync(backupDir)
+        .filter((f) => f.endsWith('.db'))
+        .map((f) => fs.statSync(path.join(backupDir, f)).mtimeMs)
+        .sort((a, b) => b - a);
+      backupsCount = files.length;
+      lastBackupAt = files[0] ?? null;
+    }
+    const countOf = (table: string) =>
+      (this.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+    return {
+      engine: 'SQLite WAL (Non-Destructive Additive Migration)',
+      schemaVersion: this.getKv<number>('schema_version', CURRENT_APP_SCHEMA_VERSION),
+      persistentFile: this.dbFilePath !== ':memory:',
+      backupsCount,
+      lastBackupAt,
+      counts: {
+        orders: countOf('orders'),
+        shoes: countOf('shoes'),
+        assignments: countOf('work_assignments'),
+        customers: this.getKv<Customer[]>('customers', []).length,
+        earnings: countOf('technician_earnings'),
+      },
+    };
+  }
+
+  createManualBackupCheckpoint(actorId: string | undefined): {
+    backupFile: string | null;
+    info: ReturnType<ProductionQueueEngine['getDatabasePersistenceInfo']>;
+  } {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat membuat checkpoint backup database.');
+    }
+    const backupFile = this.createSafetyBackup('manual_checkpoint');
+    this.insertAuditLog(actor, 'MANUAL_DB_BACKUP', 'System', 'backup', 'Owner membuat backup pengaman database (.db)');
+    return {
+      backupFile: backupFile ? path.basename(backupFile) : null,
+      info: this.getDatabasePersistenceInfo(actorId),
+    };
+  }
+
+  exportSystemBackupPayload(): {
+    exportedAt: number;
+    schemaVersion: number;
+    snapshot: ServerStateSnapshot;
+    pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+  } {
+    const pinRecords = (
+      this.db.prepare('SELECT member_id, pin_hash, updated_at FROM member_pins').all() as Array<{
+        member_id: string;
+        pin_hash: string;
+        updated_at: number;
+      }>
+    ).map((r) => ({ memberId: r.member_id, pinHash: r.pin_hash, updatedAt: r.updated_at }));
+    return {
+      exportedAt: Date.now(),
+      schemaVersion: CURRENT_APP_SCHEMA_VERSION,
+      snapshot: this.getFullSnapshot(),
+      pinRecords,
+    };
+  }
+
+  exportPortableBackup(actorId: string | undefined): {
+    exportedAt: number;
+    schemaVersion: number;
+    snapshot: ServerStateSnapshot;
+    pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+  } {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat mengekspor backup penuh database.');
+    }
+    this.createSafetyBackup('owner_export');
+    return this.exportSystemBackupPayload();
+  }
+
+  restoreSystemBackupPayload(
+    payload: {
+      snapshot: Partial<ServerStateSnapshot>;
+      pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    },
+    sourceLabel = 'Supabase Auto-Restore'
+  ): ServerStateSnapshot {
+    return this.restoreBackupInternal(null, payload, sourceLabel);
+  }
+
+  restorePortableBackup(
+    actorId: string | undefined,
+    payload: {
+      snapshot: Partial<ServerStateSnapshot>;
+      pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat memulihkan backup database.');
+    }
+    return this.restoreBackupInternal(actor, payload, 'Owner memulihkan database dari backup');
+  }
+
+  private restoreBackupInternal(
+    actor: WorkshopMember | null,
+    payload: {
+      snapshot: Partial<ServerStateSnapshot>;
+      pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    },
+    auditPrefix: string
+  ): ServerStateSnapshot {
+    if (!payload?.snapshot || !Array.isArray(payload.snapshot.orders) || !Array.isArray(payload.snapshot.shoes)) {
+      throw new QueueEngineError(400, 'INVALID_BACKUP_FILE', 'Format file backup database tidak valid.');
+    }
+
+    this.createSafetyBackup('pre_restore');
+    return this.runTx(() => {
+      const now = Date.now();
+      const s = payload.snapshot;
+      this.db.exec(`
+        DELETE FROM qc_inspections;
+        DELETE FROM technician_earnings;
+        DELETE FROM production_stage_history;
+        DELETE FROM production_queue_overrides;
+        DELETE FROM notifications;
+        DELETE FROM production_audit_logs;
+        DELETE FROM work_assignments;
+        DELETE FROM shoes;
+        DELETE FROM orders;
+        DELETE FROM idempotency_keys;
+      `);
+
+      const kvKeys: Array<keyof ServerStateSnapshot> = [
+        'settings',
+        'members',
+        'invites',
+        'technicians',
+        'templates',
+        'catalogItems',
+        'inventoryItems',
+        'inventoryMovements',
+        'customers',
+        'partners',
+        'pairInventoryUsage',
+        'paymentTransactions',
+        'holdRequests',
+        'reworkRecords',
+        'googleSyncLogs',
+        'workPhotos',
+        'orderPhotos',
+        'payrolls',
+        'payrollPayments',
+        'adjustments',
+        'archiveBatches',
+        'auditLogs',
+        'operatingExpenses',
+        'otherFinancialEntries',
+        'ownerTarget',
+        'financialSnapshots',
+        'printerSettings',
+        'whatsappTemplates',
+        'whatsappLogs',
+      ];
+      kvKeys.forEach((k) => {
+        if (s[k] !== undefined) {
+          this.setKv(k, s[k], now);
+        }
+      });
+
+      (s.orders ?? []).forEach((o) => this.saveOrder(o));
+      (s.shoes ?? []).forEach((sh) => this.saveShoe(sh));
+      (s.assignments ?? []).forEach((a) => this.saveAssignment(a));
+      (s.stageHistory ?? []).forEach((h) => this.insertStageHistory(h));
+      (s.qcInspections ?? []).forEach((q) => {
+        this.db
+          .prepare('INSERT OR REPLACE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(q.id, q.assignmentId, q.shoeId, q.createdAt, JSON.stringify(q));
+      });
+      (s.earnings ?? []).forEach((e) => {
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+          .run(e.id, e.assignmentId, e.technicianId, e.periodMonth, e.createdAt, JSON.stringify(e));
+      });
+      (s.queueOverrides ?? []).forEach((ov) => {
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO production_queue_overrides (id, work_order_id, stage_id, old_queue_number, new_queue_number, supervisor_id, reason, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(ov.id, ov.workOrderId, ov.stageId, ov.oldQueueNumber, ov.newQueueNumber, ov.supervisorId, ov.reason, ov.createdAt, JSON.stringify(ov));
+      });
+      (s.notifications ?? []).forEach((n) => {
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO notifications (id, user_id, work_order_id, notification_type, is_read, idempotency_key, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(n.id, n.userId, n.workOrderId, n.notificationType, n.isRead ? 1 : 0, n.idempotencyKey, n.createdAt, JSON.stringify(n));
+      });
+      (s.productionAuditLogs ?? []).forEach((pal) => {
+        this.db
+          .prepare('INSERT OR REPLACE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(pal.id, pal.actorId, pal.action, pal.entityId, pal.createdAt, JSON.stringify(pal));
+      });
+
+      if (Array.isArray(payload.pinRecords) && payload.pinRecords.length > 0) {
+        payload.pinRecords.forEach((pr) => {
+          if (pr.memberId && pr.pinHash && pr.pinHash.includes(':')) {
+            this.db
+              .prepare(
+                `INSERT INTO member_pins (member_id, pin_hash, updated_at)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(member_id) DO UPDATE SET pin_hash = excluded.pin_hash, updated_at = excluded.updated_at`
+              )
+              .run(pr.memberId, pr.pinHash, pr.updatedAt ?? now);
+          }
+        });
+      }
+
+      this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, now);
+      this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, now);
+      const summaryText = `${auditPrefix} (${(s.orders ?? []).length} order, ${(s.shoes ?? []).length} sepatu)`;
+      if (actor) {
+        this.insertAuditLog(actor, 'RESTORE_BACKUP', 'System', 'backup', summaryText);
+      } else {
+        const systemActor: WorkshopMember = {
+          id: 'system_recovery',
+          uid: 'system_recovery',
+          email: 'system@reshoes.id',
+          displayName: 'System Auto-Recovery',
+          role: 'OWNER',
+          slotCode: 'SYSTEM',
+          active: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.insertAuditLog(systemActor, 'SUPABASE_AUTO_RESTORE', 'System', 'backup', summaryText);
+      }
       return this.getFullSnapshot();
     });
   }
